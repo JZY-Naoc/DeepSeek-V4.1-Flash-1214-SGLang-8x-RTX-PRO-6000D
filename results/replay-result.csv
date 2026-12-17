@@ -1,0 +1,5 @@
+mode,count,right,length,right_on_four,four_n
+greedy,16,12,4,0,65536
+continue0,4,0,4,0,65536
+continue1.0,4,1,3,1,53739
+restart1.0,16,16,0,4,11401

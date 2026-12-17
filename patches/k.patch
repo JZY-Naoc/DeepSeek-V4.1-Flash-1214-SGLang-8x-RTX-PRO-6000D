@@ -1,0 +1,677 @@
+--- a/python/sglang/srt/distributed/device_communicators/pcie_ipc_ar.py
++++ b/python/sglang/srt/distributed/device_communicators/pcie_ipc_ar.py
+@@ -186,7 +186,7 @@
+     batches; ``max_rows`` is appended because it is the widest reduction served
+     and is not always a power of two.
+     """
+-    rows = [r for r in (1, 2, 4, 8, 16, 32, 64, 128, 256, 512) if r <= max_rows]
++    rows = [r for r in (1, 2, 3, 4, 5, 6, 8, 10, 12, 16, 20, 24, 32, 40, 48, 64, 80, 96, 128, 160, 192, 256, 512) if r <= max_rows]
+     if max_rows >= 1 and max_rows not in rows:
+         rows.append(max_rows)
+     return tuple(rows)
+--- a/python/sglang/srt/distributed/device_communicators/vocab_gather.py
++++ b/python/sglang/srt/distributed/device_communicators/vocab_gather.py
+@@ -219,6 +219,49 @@
+         return 0
+ 
+ 
++class PcieMarkovGather(NcclVocabGather):
++    """All-gather only the equal FP32 DSpark logits shards of this TP8 model.
++
++    Stage boundaries between graph capture / replay use different ordered streams,
++    just as in PcieIpcCommunicator. This workspace is never used by target logits.
++    Candidates and all other shapes continue through the original collective.
++    """
++    def __init__(self, group, local_width: int):
++        from flashinfer.comm.pcie_ipc_collectives.all_gather import PcieIpcAllGatherWorkspace
++        super().__init__(group)
++        self.width = local_width
++        self.ws = PcieIpcAllGatherWorkspace(
++            group=group.cpu_group, max_numel=local_width * 32, dtype=torch.float32
++        )
++        self._bound_stream = None
++        self._reported = False
++
++    def __call__(self, local: torch.Tensor) -> torch.Tensor:
++        if (
++            local.ndim != 2
++            or local.dtype != torch.float32
++            or local.shape[1] != self.width
++            or not 0 < local.shape[0] <= 32
++            or not local.is_contiguous()
++            or local.data_ptr() % 16
++            or not self.ws.supports(local)
++        ):
++            return super().__call__(local)
++        stream = torch.cuda.current_stream()
++        if self._bound_stream is None or stream != self._bound_stream:
++            self.ws.rebind_stream()
++            self._bound_stream = stream
++        rows = local.shape[0]
++        flat = self.ws.all_gather(local)
++        if not self._reported:
++            logger.info("DSpark PCIe-IPC full logits, TP8 FP32, width=%d", self.width)
++            self._reported = True
++        if rows == 1:
++            return flat.view(1, 8 * self.width)
++        return flat.view(8, rows, self.width).transpose(0, 1).contiguous().view(rows, 8 * self.width)
++
++
++
+ def make_vocab_gather(
+     group,
+     *,
+@@ -234,6 +277,10 @@
+     it for the server's largest batch, 0 leaves those slices to NCCL."""
+     if group is None or group.world_size == 1:
+         return LocalVocabGather()
++    import os
++    if (os.environ.get("OPT_PCIE_MARKOV") == "1" and group.world_size == 8 and local_width == 16160
++            and dtype == torch.float32 and torch.cuda.get_device_capability() == (12, 0)):
++        return PcieMarkovGather(group, local_width)
+     nccl = NcclVocabGather(group)
+     if not prefer_nvlink:
+         return nccl
+--- /dev/null
++++ b/python/sglang/srt/layers/attention/dsv4/v41_indexer/compact.py
+@@ -0,0 +1,91 @@
++"""SM120 V4.1 decode only. Preserve the existing per-key dot, rounding, block
++selection, top-k shapes and final ascending order. The consumers re-evaluate
++only the rows in the source's already selected blocks, including partial tails."""
++import torch
++import triton
++import triton.language as tl
++from .pairsafe import paired
++from sglang.kernels.ops.attention.dsv4.fp4_indexer import _fp4_index_logits_tile
++from sglang.kernels.ops.attention.dsv4.candidate_blocks import (
++    select_candidate_block_ids, candidate_topk
++)
++
++@triton.jit
++def _mapped(q, w, req, lens, mapping, blocks, table, out,
++            width, map_stride, block_stride, page_size, page_stride,
++            qb, qh, wb, H: tl.constexpr, COMPACT: tl.constexpr, TILE: tl.constexpr):
++    row = tl.program_id(0)
++    begin = tl.program_id(1) * TILE
++    col = begin + tl.arange(0, TILE)
++    length = tl.load(lens + row)
++    if (begin < length) | COMPACT:
++        if COMPACT:
++            block = tl.load(blocks + row * block_stride + col // 8, mask=col < width, other=-1)
++            pos = block.to(tl.int32) * 8 + (col % 8)
++        else:
++            pos = col
++        valid = (pos >= 0) & (pos < length) & (col < width)
++        rid = tl.load(req + row).to(tl.int64)
++        slot = tl.load(mapping + rid * map_stride + pos, mask=valid, other=0).to(tl.int64)
++        v = _fp4_index_logits_tile(q, w, table, row, slot, valid, page_size,
++                                   page_stride, qb, qh, wb, H, 64)
++        tl.store(out + row * width + col, v, mask=col < width)
++    else:
++        tl.store(out + row * width + col, -float("inf"), mask=col < width)
++
++def mapped_logits(q,w,req,lens,mapping,table,width,blocks=None):
++    q=q.contiguous()
++    w=w.to(torch.bfloat16).contiguous()
++    req=req.contiguous()
++    lens=lens.to(torch.int64).contiguous()
++    m,h,d=q.shape
++    assert d==128 and h==32 and q.dtype==torch.bfloat16
++    assert mapping.stride(1)==1 and table.shape[1]%68==0
++    compact=blocks is not None
++    if compact:
++        blocks=blocks.contiguous()
++        width=blocks.shape[1]*8
++    out=torch.empty((m,width),dtype=torch.float32,device=q.device)
++    _mapped[(m,triton.cdiv(width,64))](
++        q,w,req,lens,mapping,blocks if compact else req,table,out,
++        width,mapping.stride(0),blocks.stride(0) if compact else 0,table.shape[1]//68,
++        table.stride(0),q.stride(0),q.stride(1),w.stride(0),
++        H=h,COMPACT=compact,TILE=64,num_warps=4)
++    return out
++
++def select_indices(scores,lens,k,width,blocks=None,block_count=2048):
++    if blocks is None:
++        chosen=select_candidate_block_ids(scores,lens[:,None],block_count,8)
++        idx=scores.topk(k,dim=-1,sorted=False).indices
++    else:
++        chosen=blocks
++        idx=candidate_topk(scores,blocks,k,8)
++        idx=idx.masked_fill(idx<0,width)
++    return chosen,idx.sort(dim=-1).values
++
++def selected_pages(idx,lens,width,req,mapping):
++    page=mapping[req[:,None],idx.clamp_max(width-1)]
++    return torch.where(idx < lens[:,None],page,-1).to(torch.int32)
++
++def compact_index(backend,inputs,blocks=None):
++    # This model shares the ratio-1 candidate KV source across its four consumers.
++    mapping=backend.req_to_token
++    width=min(inputs.paged_metadata.max_compressed_seq_len,mapping.shape[1])
++    req,pos=inputs.req_rows,inputs.positions
++    inputs.reset_outputs()
++    if not req.shape[0] or not width:
++        return None
++    assert inputs.compress_ratio==1 and backend.block_size==8
++    indexer=inputs.indexer
++    q=indexer.queries(inputs.q_lora, inputs.freqs_cis[pos])
++    w=indexer.head_weights(inputs.x)
++    table=backend.token_to_kv_pool.get_index_k_with_scale_buffer(inputs.layer_id)
++    lens=pos+1
++    if blocks is None and q.shape[0]%2==0:
++        scores=paired(q,w,req,lens,mapping,table,width)
++    else:
++        scores=mapped_logits(q,w,req,lens,mapping,table,width,blocks)
++    k=min(indexer.index_topk,width)
++    chosen,idx=select_indices(scores,lens,k,width,blocks,backend.topk_blocks)
++    inputs.out_page_indices[:req.shape[0],:k]=selected_pages(idx,lens,width,req,mapping)
++    return chosen
+--- a/python/sglang/srt/layers/attention/dsv4/v41_indexer/dense_blocks.py
++++ b/python/sglang/srt/layers/attention/dsv4/v41_indexer/dense_blocks.py
+@@ -5,6 +5,7 @@
+ 
+ from typing import TYPE_CHECKING, List, Optional, Tuple
+ 
++import os
+ import msgspec
+ import torch
+ 
+@@ -82,6 +83,13 @@
+     ) -> None:
+         self.token_to_kv_pool = token_to_kv_pool
+         self.req_to_token = req_to_token
++        self.use_compact = (
++            os.environ.get("SPLIT_COMPACT_DECODE") == "1"
++            and torch.cuda.get_device_capability() == (12, 0)
++            and candidate_block_size == 8 and candidate_topk_blocks == 2048
++        )
++        self._reported_compact_source = False
++        self._reported_compact_used = False
+         self.topk_blocks = candidate_topk_blocks
+         self.block_size = candidate_block_size
+         self.use_deep_gemm_publish = use_deep_gemm_publish
+@@ -120,6 +128,13 @@
+         self._torch_consume_prefill(inputs, published)
+ 
+     def publish_decode(self, inputs: DecodeInputs):
++        if self.use_compact and inputs.compress_ratio == 1:
++            from .compact import compact_index
++            if not self._reported_compact_source:
++                print("SM120 compact index: full source, direct mapping, original dot", flush=True)
++                self._reported_compact_source = True
++            selected = compact_index(self, inputs)
++            return BlockIds(blocks=selected) if selected is not None else None
+         d = decode_scores(
+             inputs=inputs,
+             token_to_kv_pool=self.token_to_kv_pool,
+@@ -153,6 +168,13 @@
+         inputs: DecodeInputs,
+         published: Optional[BlockIds],
+     ) -> None:
++        if self.use_compact and inputs.compress_ratio == 1 and published is not None:
++            from .compact import compact_index
++            if not self._reported_compact_used:
++                print("SM120 compact index: gather selected blocks only", flush=True)
++                self._reported_compact_used = True
++            compact_index(self, inputs, published.blocks)
++            return
+         d = decode_scores(
+             inputs=inputs,
+             token_to_kv_pool=self.token_to_kv_pool,
+--- /dev/null
++++ b/python/sglang/srt/layers/attention/dsv4/v41_indexer/pairsafe.py
+@@ -0,0 +1,66 @@
++"""Query pairs share loads only when both positions have the same request."""
++import torch
++import triton
++import triton.language as tl
++from sglang.kernels.ops.attention.dsv4.fp4_indexer import _e2m1_decode, _fp4_index_logits_tile
++
++@triton.jit
++def _pair(q, w, req, lens, mapping, table, out,
++          width, map_stride, page_size, page_stride, qb, wb,
++          GROUP:tl.constexpr, TILE:tl.constexpr):
++    group_start = tl.program_id(0) * GROUP
++    begin = tl.program_id(1)*TILE
++    col = begin + tl.arange(0,TILE)
++    r = group_start + tl.arange(0,GROUP)
++    length = tl.load(lens+r)
++    valid = (col[None,:]<length[:,None]) & (col[None,:]<width)
++    if tl.load(req+group_start)!=tl.load(req+group_start+1):
++        for k in tl.static_range(0,2):
++            row=group_start+k
++            n=tl.load(lens+row)
++            if begin<n:
++                current=tl.load(req+row).to(tl.int64)
++                visible=(col<n)&(col<width)
++                slots=tl.load(mapping+current*map_stride+col,mask=visible,other=0).to(tl.int64)
++                x=_fp4_index_logits_tile(q,w,table,row,slots,visible,page_size,page_stride,qb,128,wb,32,64)
++                tl.store(out+row*width+col,x,mask=col<width)
++            else:
++                tl.store(out+row*width+col,-float("inf"),mask=col<width)
++    elif begin < tl.max(length,axis=0):
++        rid = tl.load(req + group_start).to(tl.int64)
++        active = col < tl.minimum(tl.max(length,axis=0),width)
++        slot = tl.load(mapping + rid*map_stride + col, mask=active, other=0).to(tl.int64)
++        pg = slot//page_size
++        off = slot%page_size
++        b = pg*page_stride
++        i = tl.arange(0,64)
++        pay=tl.load(table+b[:,None]+off[:,None]*64+i[None,:],mask=active[:,None],other=0)
++        ex=tl.load(table+b[:,None]+page_size*64+off[:,None]*4+(i[None,:]//16),mask=active[:,None],other=127)
++        scale=tl.exp2(ex.to(tl.float32)-127.)
++        lo=(_e2m1_decode(pay&15)*scale).to(tl.bfloat16)
++        hi=(_e2m1_decode(pay>>4)*scale).to(tl.bfloat16)
++        h=tl.arange(0,GROUP*32)
++        qbase=q+group_start*qb+h[:,None]*128+2*i[None,:]
++        qe=tl.load(qbase)
++        qo=tl.load(qbase+1)
++        acc=tl.dot(qe,tl.trans(lo))
++        acc+=tl.dot(qo,tl.trans(hi))
++        val=tl.maximum(acc.to(tl.bfloat16).to(tl.float32),0.)
++        weights=tl.load(w+group_start*wb+h).to(tl.float32)
++        val=(val*weights[:,None]).to(tl.bfloat16).to(tl.float32)
++        scores=tl.sum(tl.reshape(val,(GROUP,32,TILE)),axis=1).to(tl.bfloat16).to(tl.float32)
++        scores=tl.where(valid,scores,-float("inf"))
++        tl.store(out+r[:,None]*width+col[None,:],scores,mask=col[None,:]<width)
++    else:
++        tl.store(out+r[:,None]*width+col[None,:],-float("inf"),mask=col[None,:]<width)
++
++def paired(q,w,req,lens,mapping,table,width,tile=128,warps=4):
++    q=q.contiguous()
++    w=w.to(torch.bfloat16).contiguous()
++    assert q.shape[0]%2==0 and q.shape[1:]==(32,128)
++    assert mapping.stride(1)==1 and q.dtype==torch.bfloat16 and w.shape==(q.shape[0],32)
++    out=torch.empty((q.shape[0],width),dtype=torch.float32,device=q.device)
++    _pair[(q.shape[0]//2,triton.cdiv(width,tile))](q,w,req.contiguous(),lens.contiguous(),
++        mapping,table,out,width,mapping.stride(0),table.shape[1]//68,
++        table.stride(0),q.stride(0),w.stride(0),GROUP=2,TILE=tile,num_warps=warps)
++    return out
+--- a/python/sglang/srt/layers/engram.py
++++ b/python/sglang/srt/layers/engram.py
+@@ -752,7 +752,7 @@
+         if not per_node:
+             # Cached checkpoint pages, left by a previous server or by the loader,
+             # make the 512 MiB huge-page faults fall back, so empty them first.
+-            _drop_page_cache_once("before pre-faulting the per-rank shard")
++            logger.info("Split test: use normal OS page reclaim for host shard")
+             np.frombuffer(self.mm, dtype=np.uint8)[:: mmap.PAGESIZE] = 0
+         if per_node:
+             # Every rank holds the fd before rank 0 continues; the /proc path only
+@@ -813,7 +813,6 @@
+         if not per_node and huge_kb < mapped_kb * 0.98:
+             # The loader's own reads refilled the page cache; empty it again so the
+             # collapse can find contiguous memory.
+-            drop_checkpoint_page_cache()
+             self._collapse()
+             mapped_kb, huge_kb = _huge_pages_backing(self.bytes.data_ptr())
+         pct = 100.0 * huge_kb / mapped_kb if mapped_kb else 0.0
+@@ -1304,6 +1303,14 @@
+         self.staged_by_scheduler = False
+         self.peer: Optional[_PeerShards] = None
+         config = resolve_engram_config(len(column_bounds) - 1)
++        # This copy can move one layer's original FP8 rows to a mapped host shard.
++        split_layer = os.environ.get("SPLIT_HOST_LAYER")
++        if split_layer is not None:
++            if config.replication != EngramReplication.NONE or config.lookup != EngramLookup.ALL_REDUCE:
++                raise ValueError("split trial needs one shard per rank and all_reduce")
++            if layer_id == int(split_layer):
++                config = dataclasses.replace(config, placement=EngramPlacement.CPU)
++            logger.info("Split test layer=%d placement=%s lookup=%s rank=%d rows=%d mxfp4=%s", layer_id, config.placement, config.lookup, tp_rank, self.rows, mxfp4)
+         self.lookup = config.lookup
+         self._cols_per_rank = cols_per_rank(len(column_bounds) - 1, self.tp_size)
+         if config.replication == EngramReplication.GROUP_SHARDS:
+--- a/python/sglang/srt/layers/quantization/fp8_utils.py
++++ b/python/sglang/srt/layers/quantization/fp8_utils.py
+@@ -1,6 +1,8 @@
+ from __future__ import annotations
+ 
+ import logging
++import os
++import os
+ from enum import Enum
+ from functools import lru_cache, partial
+ from typing import TYPE_CHECKING, Callable, List, Optional, Tuple, Union
+@@ -2360,6 +2362,20 @@
+     else:
+         weight_scale_t = weight_scale.t() if weight_scale.ndim == 2 else weight_scale
+ 
++    if (
++        pin_tactic and bias is None and output_dtype == torch.bfloat16
++        and backend in ("cutlass", "b12x")
++        and ((weight.shape == (5120, 288) and 1 <= input_2d.shape[0] <= 40)
++             or (weight.shape == (576, 5120) and 2 <= input_2d.shape[0] <= 40)
++             or (weight.shape == (1792, 5120) and 4 <= input_2d.shape[0] <= 8))
++        and not torch.compiler.is_compiling()
++        and os.environ.get("DS1216_NATIVE_MX") == "1"
++    ):
++        from .session1216_mx2 import apply
++        native = apply(q_input, weight, x_scale_u8, weight_scale_t)
++        if native is not None:
++            return native.view(output_shape)
++
+     if pin_tactic:
+         from flashinfer.autotuner import autotune
+ 
+--- /dev/null
++++ b/python/sglang/srt/layers/quantization/session1216_mx2.py
+@@ -0,0 +1,50 @@
++"""Specializations for a TP8 shared expert, SM120. Fallback is the original dispatch."""
++from __future__ import annotations
++from functools import lru_cache
++from pathlib import Path
++import ctypes
++import hashlib
++import logging
++import os
++
++import torch
++
++log=logging.getLogger(__name__)
++
++@lru_cache(maxsize=1)
++def _launch():
++    path=Path(__file__).with_name("libsession1216_mx2.so")
++    if hashlib.sha256(path.read_bytes()).hexdigest()!="2a3f0b4bd780f4738a09230bfef844a2acc58fcb4deafefaa96ce45c9175a008":
++        raise RuntimeError("The SM120 shared expert library differs from the tested binary")
++    fun=ctypes.CDLL(str(path)).matmul
++    fun.restype=ctypes.c_int
++    fun.argtypes=[ctypes.c_void_p]*5+[ctypes.c_int]*4+[ctypes.c_void_p]
++    return fun
++
++@lru_cache(maxsize=2)
++def _report(n,k):
++    log.info("Verified native MXFP8 kernel active N=%d K=%d",n,k)
++
++def apply(x,w,a,b):
++    m,k=x.shape
++    n=w.shape[0]
++    if not ((n==5120 and k==288 and 1<=m<=40)
++            or (n==576 and k==5120 and 2<=m<=40)
++            or (n==1792 and k==5120 and 4<=m<=8)):
++        return None
++    if (x.dtype!=torch.float8_e4m3fn or w.dtype!=torch.float8_e4m3fn
++            or a.dtype!=torch.uint8 or b.dtype!=torch.uint8
++            or any(v.device!=x.device or not v.is_cuda or not v.is_contiguous() or v.data_ptr()%16
++                   for v in (x,w,a,b))):
++        return None
++    stride=4*((k+127)//128)
++    if (w.shape!=(n,k) or a.numel()!=128*stride or b.numel()!=((n+127)//128)*128*stride
++            or torch.cuda.current_device()!=x.device.index
++            or torch.cuda.get_device_capability(x.device)!=(12,0)):
++        return None
++    out=torch.empty((m,n),dtype=torch.bfloat16,device=x.device)
++    rc=_launch()(x.data_ptr(),w.data_ptr(),a.data_ptr(),b.data_ptr(),out.data_ptr(),m,n,k,0,torch.cuda.current_stream().cuda_stream)
++    if rc!=0:
++        raise RuntimeError(f"Native shared expert launch returned {rc}")
++    _report(n,k)
++    return out
+--- a/python/sglang/srt/managers/scheduler.py
++++ b/python/sglang/srt/managers/scheduler.py
+@@ -1440,6 +1440,12 @@
+     def init_chunked_prefill(self):
+         self.chunked_prefill_size = get_schedule().chunked_prefill_size
+         self.prefill_decode_interval = get_schedule().prefill_decode_interval or 0
++        # A local, opt-in policy for regular single-instance Full+SWA serving.
++        self.resume_checkpoint_tokens = int(os.getenv("DS1216_CHECKPOINT_TOKENS", "0"))
++        self.resume_min_prefill = int(os.getenv("DS1216_YIELD_MIN_TOKENS", "0"))
++        if self.resume_checkpoint_tokens:
++            logger.info("Resume policy: interior=%d tokens, yield_min=%d, decode_rounds=%d",
++                self.resume_checkpoint_tokens, self.resume_min_prefill, self.prefill_decode_interval)
+         self._prefill_decode_interval_remaining = 0
+         self.prefill_decode_interval_min_bs = (
+             get_schedule().prefill_decode_interval_min_bs
+@@ -1531,6 +1537,10 @@
+             else batch.forward_mode.is_extend()
+         )
+         if is_extend:
++            # Do not delay small questions behind an interval intended for bulk imports.
++            if (self.resume_min_prefill and not self.require_mlp_sync
++                    and (batch.extend_num_tokens or 0) < self.resume_min_prefill):
++                return
+             self._prefill_decode_interval_remaining = self.prefill_decode_interval
+ 
+     def init_metrics_reporter(self) -> None:
+@@ -4201,6 +4211,24 @@
+     def stash_chunked_request(self, req: Req):
+         if self.disaggregation_mode == DisaggregationMode.PREFILL:
+             self.checkpoint_disagg_prefill(req)
++        elif (
++            self.resume_checkpoint_tokens
++            and req.session is None
++            and not req.skip_radix_cache_insert
++            and not req.finished()
++            and req.extend_end < len(req.origin_input_ids)
++            and req.extend_end - req.kv.cache_protected_len < self.resume_checkpoint_tokens
++            and self.tree_cache.supports_prefix_sharing()
++            and self.tree_cache.supports_swa()
++            and not self.tree_cache.supports_mamba()
++            and self.tree_cache.cache_controller is None
++            and hasattr(self.tree_cache, "advance_unpublished_req")
++        ):
++            # This is an INTERIOR chunk. Keep its complete Full KV in the active
++            # request. Use the engine's own window retirement / branch handling.
++            # The final prompt and the finished turn use their normal checkpoints.
++            self.tree_cache.advance_unpublished_req(req)
++            req.prefix_len = req.extend_end
+         else:
+             checkpoint_kv_cache(req, self.tree_cache)
+ 
+--- a/python/sglang/srt/mem_cache/deepseek_v4_memory_pool.py
++++ b/python/sglang/srt/mem_cache/deepseek_v4_memory_pool.py
+@@ -2380,7 +2380,7 @@
+             input=cache_k,
+             cache=self.get_swa_raw_buffer(layer_id),
+             indices=swa_loc,
+-            page_size=self.swa_page_size,
++            page_size=self.get_swa_key_page_size(),
+             type="flashmla",
+             layout=self.kv_layout,
+         )
+@@ -2417,7 +2417,7 @@
+             positions=positions,
+             out_loc=swa_loc,
+             kvcache=self.get_swa_raw_buffer(layer_id),
+-            page_size=self.swa_page_size,
++            page_size=self.get_swa_key_page_size(),
+             layout=self.kv_layout,
+             q=q,
+         )
+--- a/python/sglang/srt/mem_cache/unified_radix_cache.py
++++ b/python/sglang/srt/mem_cache/unified_radix_cache.py
+@@ -1663,8 +1663,25 @@
+             # sliding window of live SWA and the match after the insert rejects it.
+             # The insert stops at page_floor(len(radix_key)), and a bigram key is
+             # one shorter than the tokens it spans, so measure the key.
++            retire_frontier = len(radix_key) - 1
++            if (
++                self.decoder_swa_bounded_replay
++                and up_to >= len(req.origin_input_ids)
++                and not self.is_mamba_enabled
++                and self.page_size == 256
++            ):
++                # A short follow-up can end inside the first window of a page.
++                # The lookup must leave 128 fresh tokens; it then ends one page
++                # BEFORE this prompt's aligned end. Keep that page's exact SWA,
++                # using the usual retirement frontier for a page-aligned chunk.
++                # Never widen the lookup, substitute keys, or skip tail replay.
++                remainder = len(radix_key) % self.page_size
++                if (0 < remainder < 128
++                        and len(radix_key) >= self.page_size * 2
++                        and self.window_reprefill_tail_tokens(req) == 128):
++                    retire_frontier -= remainder
+             for comp in self._components_tuple:
+-                comp.free_out_of_window_slots(req, len(radix_key) - 1, insert_params)
++                comp.free_out_of_window_slots(req, retire_frontier, insert_params)
+ 
+         if effective_cache_len <= 0:
+             for comp in self._components_tuple:
+--- a/python/sglang/srt/parser/deepseek_recipe_renderer.py
++++ b/python/sglang/srt/parser/deepseek_recipe_renderer.py
+@@ -227,6 +227,13 @@
+         self.model = MODEL_NAMES[chat_encoding_spec]
+         self.hf_tokenizer = tokenizer
+         self._fast_prompt_tokenizer = None
++        self._text_span_cache = None
++        if chat_encoding_spec == "dsv41":
++            from .message_token_cache import MessageTokenCache
++            try:
++                self._text_span_cache = MessageTokenCache(tokenizer)
++            except (ValueError, AttributeError):
++                logger.info("Keeping native recipe encoder for this vocabulary")
+         if type(tokenizer).__module__.partition(".")[0] == "fastokens":
+             from fastokens import Tokenizer
+ 
+@@ -277,7 +284,20 @@
+         """Prompt ids for `body` (see `pre_normalize`); a request recipe rejects
+         raises ValueError. `image_urls` receives the images in placeholder order."""
+         conversation = self.convert(body, effort_budget=effort_budget)
+-        prompt_ids = self.encode_conversation(conversation, effort_budget=effort_budget)
++        if (self._text_span_cache is not None and self._fast_prompt_tokenizer is None
++                and task is None and effort_budget is None
++                and not body.get("tools") and not body.get("response_format")
++                and not body.get("continue_final_message")
++                and all(m.get("role") in ("system","assistant","user")
++                        and isinstance(m.get("content"),str)
++                        and not m.get("tool_calls") and not m.get("tools")
++                        and not m.get("content_blocks")
++                        for m in body["messages"])
++                and any(len(m["content"]) >= self._text_span_cache.threshold
++                        for m in body["messages"])):
++            prompt_ids = self._text_span_cache.encode(self, conversation)
++        else:
++            prompt_ids = self.encode_conversation(conversation, effort_budget=effort_budget)
+         if image_urls is not None:
+             rendered = self._encoding.render_conversation(conversation)
+             image_urls.extend(
+--- /dev/null
++++ b/python/sglang/srt/parser/message_token_cache.py
+@@ -0,0 +1,128 @@
++"""Reuse complete, control-delimited text spans for the local 1214 tokenizer.
++
++The native adapter renders every request. Cold inputs use the native encoder,
++whose token IDs are the only values put into the cache. Nothing on disk.
++"""
++from __future__ import annotations
++from collections import OrderedDict
++import asyncio
++import threading
++import time
++import numpy as np
++
++
++class MessageTokenCache:
++    def __init__(self, backend, budget=192 * 1024**2, ttl=180.0, threshold=8192):
++        self.special = {t.content: i for i, t in backend.get_added_tokens_decoder().items()}
++        # Outside of these ranges a token is ordinary BPE for this checkpoint.
++        if set(self.special.values()) != ({0,1,2} | set(range(128000,129280))):
++            raise ValueError("Unsupported added vocabulary")
++        self.budget, self.ttl, self.threshold = budget, ttl, threshold
++        self.entries=OrderedDict()
++        self.used = 0
++        self.lock=threading.Lock()
++        self.timer=None
++        self.hits=self.fills=0
++
++    def _forget(self):
++        _, (_, _, charge) = self.entries.popitem(last=False)
++        self.used -= charge
++
++    def _expire(self, now):
++        while self.entries and next(iter(self.entries.values()))[0] <= now:
++            self._forget()
++
++    def _schedule(self):
++        if self.timer is not None or not self.entries:
++            return
++        try:
++            loop=asyncio.get_running_loop()
++        except RuntimeError:
++            return
++        delay=max(0.01,next(iter(self.entries.values()))[0]-time.monotonic())
++        self.timer=loop.call_later(delay,self._reap)
++
++    def _reap(self):
++        with self.lock:
++            self.timer=None
++            self._expire(time.monotonic())
++            self._schedule()
++
++    def _get(self,text):
++        with self.lock:
++            now=time.monotonic()
++            self._expire(now)
++            if text not in self.entries:
++                return None
++            _,data,charge=self.entries[text]
++            self.entries[text]=(now+self.ttl,data,charge)
++            self.entries.move_to_end(text)
++            self._schedule()
++            return data
++
++    def _store(self,text,ids):
++        # Immutable exact text keys; no approximate matching or hash-only lookup.
++        charge=4*len(text)+ids.size*4+512
++        if charge>self.budget or ids.size==0:
++            return
++        data=ids.tobytes()
++        with self.lock:
++            now=time.monotonic()
++            self._expire(now)
++            if text in self.entries:return
++            while self.entries and self.used+charge>self.budget:
++                self._forget()
++            self.entries[text]=(now+self.ttl,data,charge)
++            self.used+=charge
++            self.fills+=1
++            self._schedule()
++
++    def encode(self,recipe,conversation):
++        native=recipe._encoding
++        rendered=native.render_conversation(conversation)
++        text=rendered.prompt
++        if len(text)<self.threshold or rendered.image_sources:
++            return native.encode(conversation)
++        ranges=rendered.special_ranges
++        if len(ranges)>4096 or not ranges or ranges[0][0]!=0:
++            return native.encode(conversation)
++        # Never find control IDs by searching untrusted message text.
++        controls=[]
++        for a,b in ranges:
++            tok=self.special.get(text[a:b])
++            if tok is None:return native.encode(conversation)
++            controls.append(tok)
++        spans=[]
++        for j in range(len(ranges)-1):
++            left,right=ranges[j][1],ranges[j+1][0]
++            if right-left>=self.threshold:spans.append((j,text[left:right]))
++        if not spans:return native.encode(conversation)
++        cached={j:self._get(piece) for j,piece in spans}
++        if any(v is None for v in cached.values()):
++            original=native.encode(conversation)
++            values=np.asarray(original,dtype=np.int32)
++            loc=np.flatnonzero((values<3)|(values>=128000))
++            if len(loc)==len(controls) and np.array_equal(values[loc],controls):
++                for j,piece in spans:
++                    self._store(piece,values[loc[j]+1:loc[j+1]])
++            return original
++        # Only spans bounded by renderer-issued control tokens are reusable.
++        # Encoding an ordinary string in isolation can interpret literal control
++        # spellings; use the original conversation path if that happens.
++        out=[]
++        for j,(_,end) in enumerate(ranges):
++            out.append(controls[j])
++            right=ranges[j+1][0] if j+1<len(ranges) else len(text)
++            if right<=end:continue
++            if j in cached:
++                out.extend(np.frombuffer(cached[j],dtype=np.int32).tolist())
++            else:
++                ids=recipe.tokenizer.encode(text[end:right])
++                if any(i<3 or i>=128000 for i in ids):
++                    return native.encode(conversation)
++                out.extend(ids)
++        self.hits+=1
++        if self.hits==1:
++            import logging
++            logging.getLogger(__name__).info("DeepSeek 1214 cached text span reused")
++        return out

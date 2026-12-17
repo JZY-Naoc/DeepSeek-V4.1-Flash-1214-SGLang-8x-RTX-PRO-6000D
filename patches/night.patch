@@ -1,0 +1,42 @@
+--- a/python/sglang/srt/layers/moe/moe_runner/flashinfer_cutlass.py
++++ b/python/sglang/srt/layers/moe/moe_runner/flashinfer_cutlass.py
+@@ -542,11 +542,18 @@
+     if weight_global_scale is not None:
+         from flashinfer import mxfp8_quantize
+ 
+-        x, input_sf = mxfp8_quantize(
+-            x,
+-            is_sf_swizzled_layout=True,
+-            alignment=32,
+-        )
++        import os as _exp_env
++        if (_exp_env.getenv("NIGHT_PACK") == "1" and x.is_cuda
++            and x.ndim==2 and x.shape[1]==5120 and 0<x.shape[0]<=256
++            and x.dtype==torch.bfloat16 and x.is_contiguous() and x.data_ptr()%16==0
++            and torch.cuda.get_device_capability(x.device)==(12,0)):
++            from night_pack import prep
++            x,input_sf = prep(x,64)
++            if not getattr(prep, "active", False):
++                prep.active=True
++                print("NIGHT SM120 native W4A8 expert pack active",flush=True)
++        else:
++            x, input_sf = mxfp8_quantize(x,is_sf_swizzled_layout=True,alignment=32)
+         fc1_expert_weights = fc1_expert_weights.view(torch.int64)
+         fc2_expert_weights = fc2_expert_weights.view(torch.int64)
+         quant_scales = [
+--- a/python/sglang/srt/models/deepseek_common/moe_transport.py
++++ b/python/sglang/srt/models/deepseek_common/moe_transport.py
+@@ -409,6 +409,13 @@
+         from sglang.srt.layers.moe.utils import should_add_replicated_moe_output
+ 
+         with get_forward().scoped(mlp_reduce_scatter=not reduce):
++            if reduce and self.pieces is not None:
++                import os
++                if os.getenv("NIGHT_IPC") == "1":
++                    from night_ipc import try_merge
++                    value = try_merge(self.pieces)
++                    if value is not None:
++                        return value
+             value = (
+                 self.pieces.get_merged() if self.pieces is not None else self.partial
+             )

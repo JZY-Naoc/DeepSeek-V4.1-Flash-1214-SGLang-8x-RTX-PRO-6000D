@@ -1,0 +1,256 @@
+--- a/python/sglang/kernels/ops/layernorm/mhc.py
++++ b/python/sglang/kernels/ops/layernorm/mhc.py
+@@ -2249,6 +2249,59 @@
+     tl.store(part_sq_ptr + pid_s * M + offs_m, sq, mask=mask_m)
+ 
+ 
++# K, both strides and the 80-way partition are fixed for the V4.1 small-batch
++# path below. Only specialize addresses and overlap loads, retaining tf32x3.
++@triton.jit
++def _hc_stats_sm120_pipelined(
++    x_ptr,
++    w_ptr,
++    part_mix_ptr,
++    part_sq_ptr,
++    M,
++    K: tl.constexpr,
++    x_stride_m: tl.constexpr,
++    w_stride_n: tl.constexpr,
++    MIX: tl.constexpr,
++    MIX_PAD: tl.constexpr,
++    NUM_SLICES: tl.constexpr,
++    BLOCK_M: tl.constexpr,
++    BLOCK_K: tl.constexpr,
++    DOT_PRECISION: tl.constexpr,
++):
++    """Mixing dot products and row sum of squares over one K slice."""
++    pid_m = tl.program_id(0)
++    pid_s = tl.program_id(1)
++    offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
++    offs_n = tl.arange(0, MIX_PAD)
++    mask_m = offs_m < M
++    mask_n = offs_n < MIX
++    k_per_slice: tl.constexpr = K // NUM_SLICES
++    k_start = pid_s * k_per_slice
++    acc = tl.zeros([BLOCK_M, MIX_PAD], dtype=tl.float32)
++    sq = tl.zeros([BLOCK_M], dtype=tl.float32)
++    for kb in range(0, k_per_slice, BLOCK_K):
++        offs_k = k_start + kb + tl.arange(0, BLOCK_K)
++        mask_k = offs_k < k_start + k_per_slice
++        x_tile = tl.load(
++            x_ptr + offs_m[:, None] * x_stride_m + offs_k[None, :],
++            mask=mask_m[:, None] & mask_k[None, :],
++            other=0.0,
++        ).to(tl.float32)
++        w_tile = tl.load(
++            w_ptr + offs_n[None, :] * w_stride_n + offs_k[:, None],
++            mask=mask_n[None, :] & mask_k[:, None],
++            other=0.0,
++        ).to(tl.float32)
++        acc += tl.dot(x_tile, w_tile, input_precision=DOT_PRECISION)
++        sq += tl.sum(x_tile * x_tile, axis=1)
++    tl.store(
++        part_mix_ptr + (pid_s * M + offs_m[:, None]) * MIX + offs_n[None, :],
++        acc,
++        mask=mask_m[:, None] & mask_n[None, :],
++    )
++    tl.store(part_sq_ptr + pid_s * M + offs_m, sq, mask=mask_m)
++
++
+ @triton.jit
+ def _hc_mix_stats_reduce_kernel(
+     part_mix_ptr,
+@@ -2415,6 +2468,7 @@
+     ITERS: tl.constexpr,
+     EPS: tl.constexpr,
+     part_mix_residual_ptr=None,
++    PACK24: tl.constexpr = False,
+ ):
+     """One CTA per row keeps the sinkhorn reductions two-dimensional."""
+     row = tl.program_id(0)
+@@ -2424,23 +2478,36 @@
+     jj = j[:, None]
+     kk = j[None, :]
+ 
+-    a_pre = tl.zeros([HC], dtype=tl.float32)
+-    a_post = tl.zeros([HC], dtype=tl.float32)
+-    a_comb = tl.zeros([HC, HC], dtype=tl.float32)
+-    sq = tl.zeros([], dtype=tl.float32)
+-    for s in tl.static_range(NUM_SLICES):
+-        off = (s * m + row) * MIX
+-        v_pre = tl.load(part_mix_ptr + off + j)
+-        v_post = tl.load(part_mix_ptr + off + HC + j)
+-        v_comb = tl.load(part_mix_ptr + off + 2 * HC + jj * HC + kk)
+-        if part_mix_residual_ptr is not None:
+-            v_pre += tl.load(part_mix_residual_ptr + off + j)
+-            v_post += tl.load(part_mix_residual_ptr + off + HC + j)
+-            v_comb += tl.load(part_mix_residual_ptr + off + 2 * HC + jj * HC + kk)
+-        a_pre += v_pre
+-        a_post += v_post
+-        a_comb += v_comb
+-        sq += tl.load(part_sq_ptr + s * m + row)
++    if PACK24:
++        tl.static_assert(HC == 4 and MIX == 24)
++        indices = tl.arange(0, 32)
++        sums = tl.zeros([32], dtype=tl.float32)
++        sq = tl.zeros([], dtype=tl.float32)
++        for s in tl.static_range(NUM_SLICES):
++            off = (s * m + row) * MIX
++            sums += tl.load(part_mix_ptr + off + indices, mask=indices < MIX, other=0.)
++            sq += tl.load(part_sq_ptr + s * m + row)
++        a_comb = tl.reshape(tl.gather(sums, tl.arange(0, 16) + 2 * HC, axis=0), (HC, HC))
++        a_pre = tl.gather(sums, j, axis=0)
++        a_post = tl.gather(sums, j + HC, axis=0)
++    else:
++        a_pre = tl.zeros([HC], dtype=tl.float32)
++        a_post = tl.zeros([HC], dtype=tl.float32)
++        a_comb = tl.zeros([HC, HC], dtype=tl.float32)
++        sq = tl.zeros([], dtype=tl.float32)
++        for s in tl.static_range(NUM_SLICES):
++            off = (s * m + row) * MIX
++            v_pre = tl.load(part_mix_ptr + off + j)
++            v_post = tl.load(part_mix_ptr + off + HC + j)
++            v_comb = tl.load(part_mix_ptr + off + 2 * HC + jj * HC + kk)
++            if part_mix_residual_ptr is not None:
++                v_pre += tl.load(part_mix_residual_ptr + off + j)
++                v_post += tl.load(part_mix_residual_ptr + off + HC + j)
++                v_comb += tl.load(part_mix_residual_ptr + off + 2 * HC + jj * HC + kk)
++            a_pre += v_pre
++            a_post += v_post
++            a_comb += v_comb
++            sq += tl.load(part_sq_ptr + s * m + row)
+     rsqrt = 1.0 / tl.sqrt(sq * inv_k + rms_eps)
+ 
+     s0 = tl.load(scale_ptr + 0)
+@@ -2460,6 +2527,9 @@
+         comb = comb / (tl.sum(comb, axis=1)[:, None] + EPS)
+         comb = comb / (tl.sum(comb, axis=0)[None, :] + EPS)
+     tl.store(comb_ptr + row * HC * HC + jj * HC + kk, comb)
++
++
++_log_sm120_covered = [False]
+ 
+ 
+ def hc_mix_stats_sinkhorn(
+@@ -2499,7 +2569,18 @@
+     if block_k == 32:
+         # SM120's 8-row tile changes rounding relative to 16/32-row batches.
+         block_m = max(16, block_m)
+-    _hc_mix_stats_partial_kernel[(triton.cdiv(m, block_m), num_slices)](
++    fast = (
++        block_k == 32 and block_m == 16 and num_slices == 80
++        and 1 <= m <= 160 and k == 20480 and mix == 24 and hc_mult == 4
++        and x_flat.dtype == torch.bfloat16 and x_flat.stride(0) == k
++        and hc_fn.stride(0) == k and _HC_MIX_NUM_WARPS == 4
++        and _HC_MIX_DOT_PRECISION == "tf32x3" and sinkhorn_iters == 20
++    )
++    if fast and not _log_sm120_covered[0]:
++        _log_sm120_covered[0] = True
++        logger.info("SM120 3-stage mHC+PACK24 active, M=%d, K=%d", m, k)
++    partial = _hc_stats_sm120_pipelined if fast else _hc_mix_stats_partial_kernel
++    partial[(triton.cdiv(m, block_m), num_slices)](
+         x_flat,
+         hc_fn,
+         part_mix,
+@@ -2515,7 +2596,7 @@
+         BLOCK_K=block_k,
+         DOT_PRECISION=_HC_MIX_DOT_PRECISION,
+         num_warps=_HC_MIX_NUM_WARPS,
+-        num_stages=_HC_MIX_NUM_STAGES,
++        num_stages=3 if fast else _HC_MIX_NUM_STAGES,
+     )
+     if _is_hip:
+         hc_mix_reduce_sinkhorn_vec(
+@@ -2551,6 +2632,7 @@
+         NUM_SLICES=num_slices,
+         ITERS=sinkhorn_iters,
+         EPS=hc_eps,
++        PACK24=fast,
+         num_warps=1,
+     )
+     return pre, post, comb
+--- a/python/sglang/srt/speculative/dspark_components/dspark_planner.py
++++ b/python/sglang/srt/speculative/dspark_components/dspark_planner.py
+@@ -324,6 +324,9 @@
+             or not self._dynamic_graph_tier
+         ):
+             return True
++        if num_reqs == 1:
++            # The only request always consumes the entire fixed window.
++            return False
+         full_tier = self._compact_graph_tier(num_reqs * self.verify_num_draft_tokens)
+         floor_tier = self._compact_graph_tier(
+             num_reqs * max(self._schedule_cfg.min_verify_len, 1)
+--- a/python/sglang/srt/speculative/dspark_components/dspark_verify.py
++++ b/python/sglang/srt/speculative/dspark_components/dspark_verify.py
+@@ -487,6 +487,8 @@
+         sampling_info,
+         verify_window: VerifyWindow,
+         inject_gate: bool = False,
++        fixed_one: bool = False,
++        full_ids=None,
+     ) -> tuple[TargetVerifyResult, torch.Tensor]:
+         stride = self.verify_num_draft_tokens
+         full_block = layout.is_full_block(stride)
+@@ -495,9 +497,9 @@
+             ragged_window = RaggedVerifyWindow(
+                 positions=verify_window.positions_2d.reshape(-1),
+                 verify_cache_loc=verify_window.verify_cache_loc,
+-                verify_ids=torch.cat((draft_block_ids[:, :1], draft_tokens), dim=1)
+-                .reshape(-1)
+-                .to(torch.int64),
++                verify_ids=(full_ids if full_ids is not None else
++                            torch.cat((draft_block_ids[:, :1], draft_tokens), dim=1)
++                           ).reshape(-1).to(torch.int64),
+                 window_index=None,
+             )
+         else:
+@@ -512,7 +514,13 @@
+                 model_runner=self.model_runner,
+             )
+         if self.verify_epilogue is not None:
+-            self.verify_epilogue.begin_step(layout.verify_lens, armed=inject_gate)
++            if fixed_one and full_block:
++                assert bs == 1
++                self.verify_epilogue.begin_static_step(bs, armed=inject_gate)
++            else:
++                # begin_step invalidates the fixed-window state before every
++                # adaptive replay, including the first one after a transition.
++                self.verify_epilogue.begin_step(layout.verify_lens, armed=inject_gate)
+         target_verify = self._run_ragged(
+             batch=batch,
+             layout=layout,
+--- a/python/sglang/srt/speculative/dspark_components/dspark_worker_v2.py
++++ b/python/sglang/srt/speculative/dspark_components/dspark_worker_v2.py
+@@ -1085,12 +1085,21 @@
+ 
+         confidence = proposal.confidence
+ 
+-        verify_token_budget = self._verify_planner.resolve_verify_token_budget(
++        # Single-host TP8 without DP/PP. Avoid consulting lagged confidence
++        # on a 1-row batch. Keep the captured target ABI for all batch sizes.
++        fixed_one = (bs == 1 and self._verify_planner.is_compact_mode
++                     and not get_parallel().attn_dp_enabled and get_parallel().pp_size == 1)
++        verify_token_budget = None if fixed_one else self._verify_planner.resolve_verify_token_budget(
+             draft_input=draft_input,
+             confidence=confidence,
+             prefix_lens=prefix_lens,
+             req_pool_indices=batch.req_pool_indices,
+         )
++        if getattr(self, "_last_fixed_one", None) != fixed_one:
++            self._last_fixed_one = fixed_one
++            if getattr(self, "_switches_seen", 0) < 12:
++                self._switches_seen = getattr(self, "_switches_seen", 0) + 1
++                logger.info("Hybrid verify fixed_one=%s batch=%d budget=%s",fixed_one,bs,verify_token_budget)
+ 
+         layout = self._verify_planner.schedule_layout(
+             req_pool_indices=batch.req_pool_indices,
+@@ -1159,6 +1168,8 @@
+                     sampling_info=sampling_info,
+                     verify_window=verify_window,
+                     inject_gate=fold_eligible,
++                    fixed_one=fixed_one,
++                    full_ids=verify_ids_2d if fixed_one else None,
+                 )
+             else:
+                 if (

@@ -1,0 +1,16 @@
+*.so
+*.bin
+*.npz
+*.log
+*.key
+*.pem
+*.jsonl
+*.safetensors
+*.sqlite*
+__pycache__/
+.cache/
+.venv/
+experiments/ar/
+experiments/lib/
+experiments/shm/
+.env

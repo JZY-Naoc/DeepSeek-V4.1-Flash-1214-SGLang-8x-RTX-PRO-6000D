@@ -1,0 +1,337 @@
+--- a/python/sglang/srt/eplb/expert_location_dispatch.py
++++ b/python/sglang/srt/eplb/expert_location_dispatch.py
+@@ -162,6 +162,11 @@
+     device = topk_ids.device
+     topk_ids = topk_ids.flatten()
+ 
++    import os
++    if (os.environ.get("H_PERMUTE_ONLY") == "1" and info.rank_invariant and
++        info.partial_logical_to_all_physical_map.shape[0] == 384 and
++        info.num_physical_experts == 384):
++        return info.partial_logical_to_all_physical_map[:, 0][topk_ids].to(original_dtype).view(topk_ids_original_shape)
+     num_valid = info.partial_logical_to_all_physical_map_num_valid[topk_ids]
+     if info.rank_invariant:
+         slots_per_token = (
+--- a/python/sglang/srt/layers/attention/dsv4/v41_indexer/compact.py
++++ b/python/sglang/srt/layers/attention/dsv4/v41_indexer/compact.py
+@@ -72,7 +72,12 @@
+     mapping=backend.req_to_token
+     width=min(inputs.paged_metadata.max_compressed_seq_len,mapping.shape[1])
+     req,pos=inputs.req_rows,inputs.positions
+-    inputs.reset_outputs()
++    import os
++    fuse_pages = (os.getenv("H_FUSE_PAGES") == "1" and
++                  inputs.out_page_indices.shape[0] == req.shape[0] and
++                  inputs.out_page_indices.shape[1] <= 512 and req.ndim == 1 and pos.ndim == 1)
++    if not fuse_pages or not req.shape[0] or not width:
++        inputs.reset_outputs()
+     if not req.shape[0] or not width:
+         return None
+     assert inputs.compress_ratio==1 and backend.block_size==8
+@@ -86,6 +91,21 @@
+     else:
+         scores=mapped_logits(q,w,req,lens,mapping,table,width,blocks)
+     k=min(indexer.index_topk,width)
++    if fuse_pages:
++        from .hybrid_pages import write_pages
++        values = None
++        if blocks is None:
++            chosen=select_candidate_block_ids(scores,lens[:,None],backend.topk_blocks,8)
++            idx=scores.topk(k,dim=-1,sorted=False).indices
++        elif scores.shape[1] >= k and blocks.stride(1) == 1:
++            chosen=blocks
++            values,idx=scores.topk(k,dim=-1,sorted=False)
++        else:
++            chosen,idx=select_indices(scores,lens,k,width,blocks,backend.topk_blocks)
++            inputs.out_page_indices[:req.shape[0],:k]=selected_pages(idx,lens,width,req,mapping)
++            return chosen
++        write_pages(idx.contiguous(),lens,width,req,mapping,inputs.out_page_indices,values,blocks)
++        return chosen
+     chosen,idx=select_indices(scores,lens,k,width,blocks,backend.topk_blocks)
+     inputs.out_page_indices[:req.shape[0],:k]=selected_pages(idx,lens,width,req,mapping)
+     return chosen
+--- /dev/null
++++ b/python/sglang/srt/layers/attention/dsv4/v41_indexer/hybrid_pages.py
+@@ -0,0 +1,33 @@
++"""Fused integer-only sort, page lookup and padding for the DSv4 indexer."""
++import torch
++import triton
++import triton.language as tl
++
++@triton.jit
++def _write_pages(INDEX, LENS, REQ, MAP, OUT, VALUES, BLOCKS, width, index_stride, lens_stride, req_stride, map_stride, out_stride, blk_stride, CAND:tl.constexpr, K:tl.constexpr, C:tl.constexpr, B:tl.constexpr):
++    row=tl.program_id(0)
++    i=tl.arange(0,B)
++    x=tl.load(INDEX+row*index_stride+i,mask=i<K,other=2147483647).to(tl.int32)
++    # Invalid candidate IDs sort to the right as in the torch reference.
++    if CAND:
++        vals=tl.load(VALUES+row*index_stride+i,mask=i<K,other=-float("inf"))
++        block=tl.load(BLOCKS+row*blk_stride+x//8,mask=i<K,other=-1).to(tl.int32)
++        x=tl.where(vals==-float("inf"),-1,block*8+(x%8))
++    x=tl.where(x<0,width,x)
++    col=tl.sort(x,dim=0)
++    length=tl.load(LENS+row*lens_stride)
++    rid=tl.load(REQ+row*req_stride).to(tl.int64)
++    valid=(i<K)&(col<length)
++    v=tl.load(MAP+rid*map_stride+tl.minimum(col,width-1),mask=valid,other=-1)
++    tl.store(OUT+row*out_stride+i,v,mask=i<C)
++
++def write_pages(idx,lens,width,req,mapping,out,values=None,blocks=None):
++    m,k=idx.shape
++    assert idx.stride(1)==out.stride(1)==mapping.stride(1)==1 and 0<k<=out.shape[1]<=512
++    assert width>0 and width<2**30 and out.shape[0]>=m
++    assert req.ndim==lens.ndim==1
++    cand=blocks is not None
++    if cand:
++        assert blocks.shape[0]==m and blocks.stride(1)==1 and values.stride()==idx.stride()
++    _write_pages[(m,)](idx,lens,req,mapping,out,values if cand else idx,blocks if cand else idx,width,idx.stride(0),lens.stride(0),req.stride(0),
++        mapping.stride(0),out.stride(0),blocks.stride(0) if cand else 0,CAND=cand,K=k,C=out.shape[1],B=triton.next_power_of_2(out.shape[1]),num_warps=4)
+--- a/python/sglang/srt/layers/engram.py
++++ b/python/sglang/srt/layers/engram.py
+@@ -1762,12 +1762,15 @@
+         *,
+         input_ids: torch.Tensor,
+         cp_all_tokens: bool = False,
++        early_rows: Optional[torch.Tensor] = None,
+     ) -> torch.Tensor:
+         """x [T, hc_mult, dim]; hash_ids [T, n_hash_cols] and input_ids [T] for this
+         layer."""
+         # The lookup runs first even for an idle DP-attention batch: under DP
+         # attention it is a collective every rank has to join.
+-        if (
++        if early_rows is not None:
++            emb = early_rows
++        elif (
+             self.embed.staged_by_scheduler
+             and forward_batch is not None
+             and forward_batch.forward_mode.is_extend_without_speculative()
+--- a/python/sglang/srt/model_executor/model_runner_components/cuda_graph_setup.py
++++ b/python/sglang/srt/model_executor/model_runner_components/cuda_graph_setup.py
+@@ -845,6 +845,17 @@
+         )
+         GraphRunnerCls = graph_runners[model_runner.device]
+     runner = GraphRunnerCls(model_runner)
++    from sglang.srt.speculative.ragged_verify import dual_enabled, single_target
++    if (dual_enabled() and not model_runner.is_draft_worker
++            and getattr(runner, "ragged_verify_mode", False)
++            and model_runner.spec_algorithm.is_dspark()):
++        with single_target(model_runner):
++            fixed = GraphRunnerCls(model_runner)
++        assert not fixed.ragged_verify_mode and fixed.capture_bs == [1]
++        assert fixed._target_metadata_glue and fixed._early_verify_metadata is not None
++        assert fixed.buffers is not runner.buffers
++        runner.hybrid_single_runner = fixed
++        logger.info("Dual verify captured: static bs=1 glue=on early=on, compact=%s",runner.capture_bs)
+ 
+     after_mem = get_available_gpu_memory(model_runner.device, model_runner.gpu_id)
+     memory_usage_gb = before_mem - after_mem
+--- a/python/sglang/srt/model_executor/runner/decode_cuda_graph_runner.py
++++ b/python/sglang/srt/model_executor/runner/decode_cuda_graph_runner.py
+@@ -433,6 +433,14 @@
+             self.captured_req_width,
+             gathered_buffer_required=self.require_gathered_buffer,
+         )
++        from sglang.srt.speculative.ragged_verify import _fixed_single
++        self.hybrid_single = _fixed_single.get()
++        if self.hybrid_single:
++            assert not model_runner.is_draft_worker
++            assert self.capture_forward_mode == ForwardMode.TARGET_VERIFY
++            assert 1 in self.capture_bs
++            self.capture_bs = [1]
++            self.compile_bs = [b for b in self.compile_bs if b == 1]
+         self.max_bs = max(self.capture_bs)
+         if KTRANSFORMERS_AVAILABLE:
+             KTMoEWrapper.set_capture_batch_sizes(self.capture_bs)
+--- a/python/sglang/srt/models/deepseek_v4.py
++++ b/python/sglang/srt/models/deepseek_v4.py
+@@ -4009,6 +4009,9 @@
+                 self.hc_head_base,
+                 self.hc_head_scale,
+             ) = make_hc_head_params(hc_mult, config.hidden_size)
++        import os as _henv
++        self._host_stream = (torch.cuda.Stream() if _is_cuda and
++            _henv.getenv("H_ENGRAM_PREFETCH") == "1" else None)
+         self.engram_hasher = None
+         if self.engram_layout is not None:
+             self.engram_hasher = EngramHasher.from_config(
+@@ -4177,6 +4180,26 @@
+                 bcg_deepseek_v4_engram_hash_ids(self.engram_hasher, input_ids, hash_ids)
+             else:
+                 hash_ids = self.engram_hasher(input_ids, forward_batch)
++        # Only gather the local host shard asynchronously. Keep all TP reductions
++        # on their original stream so concurrent collectives never share scratch.
++        host_rows = None
++        if (self._host_stream is not None and hash_ids is not None and
++            forward_batch.forward_mode.is_target_verify() and not cp_extend
++            and 0 < hash_ids.shape[0] <= 160 and self.start_layer <= 14 < self.end_layer
++            and forward_batch.engram_staged_rows is None and get_parallel().attn_dp_size == 1):
++            owner = self.layers[14].engram
++            if (owner is not None and owner.embed.host_table is not None and
++                    owner.embed.peer is None and not owner.embed._shared):
++                main = torch.cuda.current_stream()
++                side = self._host_stream
++                side.wait_stream(main)
++                hash_ids.record_stream(side)
++                with torch.cuda.stream(side):
++                    host_rows = owner.embed._owned_rows(hash_ids[:, owner.layer_hash_index])
++                host_rows.record_stream(main)
++                if not getattr(self, "_logged_host", False):
++                    self._logged_host = True
++                    logger.info("H14 PCIe shard read scheduled ahead of transformer layers")
+         tail = None
+         if (
+             self.late_layer_start is not None
+@@ -4354,12 +4377,17 @@
+             if engram is not None:
+                 # No local name holds the pre-Engram residual: it would stay alive
+                 # until the next Engram layer.
++                early_rows = None
++                if i == 14 and host_rows is not None:
++                    torch.cuda.current_stream().wait_stream(self._host_stream)
++                    early_rows = engram.embed._reduce_owned_rows(host_rows)
+                 hidden_states = engram(
+                     state.residual,
+                     hash_ids[:, engram.layer_hash_index],
+                     forward_batch,
+                     input_ids=input_ids,
+                     cp_all_tokens=cp_extend,
++                    early_rows=early_rows,
+                 )
+                 state = state.with_residual(hidden_states)
+                 if _is_cuda:
+--- a/python/sglang/srt/speculative/dspark_components/dspark_worker_v2.py
++++ b/python/sglang/srt/speculative/dspark_components/dspark_worker_v2.py
+@@ -414,10 +414,14 @@
+         target_is_dsv41 = target_model_type(self.target_worker) == "deepseek_v41"
+         # SGLANG_OPT_DSV41_TARGET_METADATA_EARLY: the static verify's inputs are final
+         # after the head; the target runner stages their metadata beside the draft.
++        from sglang.srt.speculative.ragged_verify import dual_enabled
++        self._dual_enabled = (dual_enabled() and target_is_dsv41 and
++                              self._verify_planner.is_compact_mode and
++                              not get_parallel().attn_dp_enabled and get_parallel().pp_size == 1)
+         self._verify_inputs_ready: Optional[torch.cuda.Event] = (
+             torch.cuda.Event()
+             if envs.SGLANG_OPT_DSV41_TARGET_METADATA_EARLY.get()
+-            and self._verify_planner.mode_value == "static"
++            and (self._dual_enabled or self._verify_planner.mode_value == "static")
+             and not get_parallel().attn_dp_enabled
+             and torch.device(self.device).type == "cuda"
+             else None
+@@ -962,6 +966,16 @@
+         grammar_barrier=None,
+         coordination_plan=None,
+     ) -> GenerationBatchResult:
++        if self._dual_enabled and batch.seq_lens is not None and len(batch.seq_lens) == 1 and not batch.forward_mode.is_idle():
++            from sglang.srt.speculative.ragged_verify import single_target
++            model = self.target_worker.model_runner
++            fixed = getattr(model.decode_cuda_graph_runner, "hybrid_single_runner", None)
++            if fixed is not None:
++                with single_target(model, fixed):
++                    return self._forward_decode_routed(batch, on_publish, grammar_barrier, coordination_plan, True)
++        return self._forward_decode_routed(batch, on_publish, grammar_barrier, coordination_plan, False)
++
++    def _forward_decode_routed(self, batch, on_publish, grammar_barrier, coordination_plan, use_fixed):
+         if batch.spec_info is None:
+             batch.spec_info = DFlashDraftInputV2.create_idle_input(device=self.device)
+         draft_input = batch.spec_info
+@@ -1032,7 +1046,7 @@
+             bonus=draft_input.bonus_tokens.view(-1) if anchor_ids is not None else None,
+             anchor_ids=anchor_ids,
+         )
+-        if self._verify_inputs_ready is not None:
++        if self._verify_inputs_ready is not None and (not self._dual_enabled or use_fixed):
+             # The verify's inputs are final here; the early metadata waits for this.
+             self._verify_inputs_ready.record()
+ 
+@@ -1071,7 +1085,7 @@
+                 sampling_info=sampling_info,
+                 anchor_prepared=anchor_ids is not None,
+             )
+-        if self._verify_inputs_ready is not None:
++        if self._verify_inputs_ready is not None and (not self._dual_enabled or use_fixed):
+             self._stage_target_verify_metadata(
+                 batch=batch,
+                 verify_window=verify_window,
+@@ -1101,7 +1115,7 @@
+                 self._switches_seen = getattr(self, "_switches_seen", 0) + 1
+                 logger.info("Hybrid verify fixed_one=%s batch=%d budget=%s",fixed_one,bs,verify_token_budget)
+ 
+-        layout = self._verify_planner.schedule_layout(
++        layout = None if use_fixed else self._verify_planner.schedule_layout(
+             req_pool_indices=batch.req_pool_indices,
+             prefix_lens=prefix_lens,
+             device=device,
+@@ -1174,7 +1188,7 @@
+             else:
+                 if (
+                     self._verify_epilogue is not None
+-                    and self._verify_planner.mode_value == "static"
++                    and (use_fixed or self._verify_planner.mode_value == "static")
+                 ):
+                     self._verify_epilogue.begin_static_step(bs, fold_eligible)
+                 target_verify = self._verify_executor.run_non_compact(
+@@ -1187,6 +1201,13 @@
+                 hidden_strided = None
+         logits_output = target_verify.logits_output
+         can_run_cuda_graph = target_verify.can_run_cuda_graph
++        if self._dual_enabled and get_parallel().tp_rank == 0:
++            key = (use_fixed, bool(can_run_cuda_graph))
++            if getattr(self, "_dual_last", None) != key:
++                self._dual_last = key
++                if getattr(self, "_dual_count", 0) < 60:
++                    self._dual_count = getattr(self, "_dual_count", 0) + 1
++                    logger.info("Target replay static=%s graph=%s batch=%d",use_fixed,can_run_cuda_graph,bs)
+         if batch.has_grammar:
+             # run_compact scatters its rows back to (bs * chain_len), so the mask
+             # lines up with the logits on both verify paths.
+@@ -1211,7 +1232,7 @@
+         folded_accept = (
+             fold_eligible
+             and can_run_cuda_graph
+-            and (run_compact or self._verify_planner.mode_value == "static")
++            and (use_fixed or run_compact or self._verify_planner.mode_value == "static")
+         )
+         region_accept = None
+         if (
+--- a/python/sglang/srt/speculative/ragged_verify.py
++++ b/python/sglang/srt/speculative/ragged_verify.py
+@@ -16,7 +16,39 @@
+     COMPACT = "compact"
+ 
+ 
++from contextvars import ContextVar
++from contextlib import contextmanager
++import os
++
++def dual_enabled():
++    return os.getenv("H_DUAL_VERIFY", "0") == "1"
++
++_fixed_single = ContextVar("dspark_single_target", default=False)
++
++@contextmanager
++def single_target(model, runner=None):
++    # The scheduler calls the worker synchronously. Both runners own their
++    # persistent input and metadata addresses; the model and KV pages are shared.
++    token = _fixed_single.set(True)
++    primary = model.attn_backend
++    saved = getattr(model, "decode_cuda_graph_runner", None)
++    try:
++        if runner is None:
++            model.attn_backend = model._get_attention_backend()
++            assert model.attn_backend is not primary
++        else:
++            model.attn_backend = runner.attn_backend
++            model.decode_cuda_graph_runner = runner
++        yield
++    finally:
++        model.attn_backend = primary
++        if runner is not None:
++            model.decode_cuda_graph_runner = saved
++        _fixed_single.reset(token)
++
+ def read_ragged_verify_mode() -> RaggedVerifyMode:
++    if _fixed_single.get():
++        return RaggedVerifyMode.STATIC
+     value = envs.SGLANG_RAGGED_VERIFY_MODE.get()
+     for mode in RaggedVerifyMode:
+         if value == mode.value:

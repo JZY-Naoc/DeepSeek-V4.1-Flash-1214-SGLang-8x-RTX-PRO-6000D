@@ -1,0 +1,141 @@
+--- a/python/sglang/srt/entrypoints/http_server.py
++++ b/python/sglang/srt/entrypoints/http_server.py
+@@ -935,6 +935,13 @@
+ async def set_internal_state(
+     obj: Annotated[SetInternalStateReq, Body()], request: Request
+ ):
++    if any(k.startswith("portal_kv:") for k in obj.server_args):
++        import hmac
++        from pathlib import Path
++        token=Path(__import__("os").environ["KV_CONTROL_FILE"]).read_text().strip()
++        if (request.client is None or request.client.host!="127.0.0.1" or not token or
++            not hmac.compare_digest(request.headers.get("x-kv-control","").encode(),token.encode())):
++            raise HTTPException(status_code=403,detail="Private operation")
+     res = await _global_state.tokenizer_manager.set_internal_state(obj)
+     return res
+ 
+--- a/python/sglang/srt/managers/io_struct.py
++++ b/python/sglang/srt/managers/io_struct.py
+@@ -2600,6 +2600,7 @@
+ 
+ class SetInternalStateReqOutput(BaseReq, kw_only=True):
+     updated: bool
++    portal_report: Optional[str] = None
+ 
+ 
+ class GetHiCacheL3LayoutReq(BaseReq, kw_only=True):
+--- a/python/sglang/srt/managers/schedule_batch.py
++++ b/python/sglang/srt/managers/schedule_batch.py
+@@ -1025,6 +1025,7 @@
+             self.cache_salt = (
+                 "sglang-mm-v1:"
+                 + structured_digest((self._user_cache_salt, identities)).hex()
++                + (":" + self._user_cache_salt if self._user_cache_salt else "")
+             )
+ 
+     def _extend_session_image_inputs(self, image_inputs):
+--- a/python/sglang/srt/managers/scheduler_components/internal_state.py
++++ b/python/sglang/srt/managers/scheduler_components/internal_state.py
+@@ -149,8 +149,13 @@
+     # ------------------------------------------------------------------ update
+ 
+     def set_internal_state(self, recv_req: SetInternalStateReq):
++        requested = recv_req.server_args
++        if len(requested)==1 and next(iter(requested)).startswith("portal_kv:"):
++            import json
++            from .portal_kv import handle
++            result = handle(self.scheduler, next(iter(requested)).split(":",1)[1])
++            return SetInternalStateReqOutput(updated="error" not in result,portal_report=json.dumps(result))
+         handlers = self._update_handlers()
+-        requested = recv_req.server_args
+         try:
+             for key, value in requested.items():
+                 handler = handlers.get(key)
+--- /dev/null
++++ b/python/sglang/srt/managers/scheduler_components/portal_kv.py
+@@ -0,0 +1,73 @@
++"""Scheduler-thread operations on the local GPU-only FULL/SWA prefix tree."""
++import hashlib
++import re
++import logging
++from collections import defaultdict
++import torch.distributed as dist
++from sglang.srt.runtime_context import get_parallel
++from sglang.srt.mem_cache.unified_cache.component_type import BASE_COMPONENT_TYPE
++
++def owner(salt):
++    if not salt:return 'unassigned'
++    if salt.startswith('sglang-mm-v1:') and salt.count(':')==2:
++        salt=salt.split(':')[2]
++    if not re.fullmatch('[0-9a-f]{64}',salt):return 'unassigned'
++    return hashlib.sha256(salt.encode()).hexdigest()
++
++def inspect(s,target):
++    cache=s.tree_cache
++    core=cache.tree_core
++    if cache.is_write_back or s.enable_hierarchical_cache:raise ValueError('Not GPU-only')
++    stats={};nodes=[];blocked=False
++    stack=[(n,None) for n in core.root_node.children.values()]
++    while stack:
++        node,parent=stack.pop()
++        user=parent if parent else owner(node.key.cache_salt)
++        if parent and owner(node.key.cache_salt)!=user:raise ValueError('Mixed branch')
++        base=node.component_data[BASE_COMPONENT_TYPE]
++        count=len(base.value) if base.value is not None else 0
++        row=stats.setdefault(user,{'resident':0,'locked':0})
++        row['resident']+=count
++        if base.lock_ref:row['locked']+=count
++        if target==user:
++            if any(cd.lock_ref or cd.host_lock_ref or cd.session_ref or cd.host_value is not None for cd in node.component_data):
++                blocked=True
++            if not count:blocked=True
++            nodes.append(node)
++        stack.extend((n,user) for n in node.children.values())
++    alloc=s.token_to_kv_pool_allocator
++    cap=int(alloc.size_full)
++    free=int(alloc.full_available_size())
++    evictable=int(core.full_evictable_size())
++    info=dict(users=stats,total=cap,free=free,evictable=evictable,used=cap-free-evictable)
++    return info,nodes,blocked
++
++def handle(s,target):
++    if target!='stats' and not re.fullmatch('[0-9a-f]{64}',target):return {'error':'invalid'}
++    try:
++        data,nodes,blocked=inspect(s,target)
++        if target=='stats':return data
++        if not s.is_fully_idle() or blocked:
++            vote='busy'
++        else:
++            vote=(len(nodes),data['users'].get(target,{}).get('resident',0),data['free'],data['evictable'])
++    except Exception:
++        logging.exception("Portal cache inspection failed")
++        if target=='stats':return {'error':'unsupported'}
++        vote='unsupported'
++    group=get_parallel().tp_group.cpu_group
++    votes=[None]*dist.get_world_size(group)
++    dist.all_gather_object(votes,vote,group=group)
++    if 'busy' in votes:return {'error':'busy'}
++    if isinstance(vote,str) or not all(v==vote for v in votes):return {'error':'inconsistent'}
++    cache=s.tree_cache
++    tracker=defaultdict(int)
++    # Postorder: free descendants before parents through the normal eviction path.
++    for node in reversed(nodes):
++        if not cache.tree_core._is_device_leaf(node):return {'error':'not_leaf'}
++        cache._evict_device_leaf(node.id,tracker)
++    updated,remaining,_=inspect(s,target)
++    released=tracker[BASE_COMPONENT_TYPE]
++    if remaining or released!=vote[1] or updated['free']-data['free']!=released:
++        return {'error':'verify_failed'}
++    return {'released':released}
+--- a/python/sglang/srt/managers/tokenizer_control_mixin.py
++++ b/python/sglang/srt/managers/tokenizer_control_mixin.py
+@@ -1021,6 +1021,9 @@
+         responses: List[
+             SetInternalStateReqOutput
+         ] = await self.set_internal_state_communicator(obj)
++        if any(k.startswith("portal_kv:") for k in obj.server_args):
++            import json
++            return json.loads(responses[0].portal_report) if responses and responses[0].portal_report else {"error":"no_response"}
+         return [res.updated for res in responses]
+ 
+     async def dumper_control(
