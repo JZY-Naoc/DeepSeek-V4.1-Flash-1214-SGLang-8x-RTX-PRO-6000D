@@ -3,7 +3,7 @@ from pathlib import Path
 import argparse, hashlib, json, subprocess, tarfile, tempfile, ast
 ROOT=Path(__file__).resolve().parent
 meta=json.loads((ROOT/'source.json').read_text())
-chains={'k':['k'],'h':['k','h'],'managed':['k','h','managed'],'dual':['k','h','dual'],'night':['k','h','dual','night']}
+chains={'k':['k'],'h':['k','h'],'managed':['k','h','managed'],'mm-prefix':['k','h','managed','mm-prefix'],'dual':['k','h','dual'],'night':['k','h','dual','night']}
 def restore(tag,src,dest):
     src,dest=Path(src).resolve(),Path(dest).resolve()
     dest.mkdir(mode=0o700,parents=True,exist_ok=False)

@@ -27,11 +27,14 @@ export PYTHONPATH="$TREE/python"
 export H_ENGRAM_PREFETCH=0 H_FUSE_PAGES=0 H_DUAL_VERIFY=0 H_PERMUTE_ONLY=0 NIGHT_PACK=0 NIGHT_IPC=0
 table=$ROOT/profiles/sps.json
 export SGLANG_RAGGED_VERIFY_MODE=compact
-export SGLANG_UNIFIED_RADIX_TREE_CORE_BACKEND=rust
+export SGLANG_UNIFIED_RADIX_TREE_CORE_BACKEND=rust KM_MM_PREFIX=0
 case "$variant" in
  k) export SGLANG_RAGGED_VERIFY_MODE=static ;;
  h) ;;
- managed)
+ managed|mm-prefix)
+    if [[ "$variant" == mm-prefix ]]; then
+      export KM_MM_PREFIX=1 SGLANG_MAX_NEW_TOKENS_LIMIT=393216
+    fi
     export SGLANG_UNIFIED_RADIX_TREE_CORE_BACKEND=python
     : "${KV_CONTROL_FILE:?Provide a private local token file}"
     test -s "$KV_CONTROL_FILE"

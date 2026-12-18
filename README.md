@@ -1,6 +1,18 @@
-# SM120 八卡推理优化存档
+# 8 × NVIDIA RTX PRO 6000D · SM120 推理优化存档
 
-原始 DeepSeek V4.1 Flash 1214 权重，单机八张 RTX 6000D，TP8 / EP4。生产基线是 H，当前启用账号级 KV 管理的配置为 managed。模型和运行环境需单独准备。此仓库为脱敏后的工程快照，未包含任何在线凭证、原始请求、运行日志、数据库、训练数据、设备唯一标识或机器目录。
+原始 DeepSeek V4.1 Flash 1214 权重，单机八张 RTX PRO 6000D，TP8 / EP4。当前版本 `mm-prefix` 在 H 与 managed 基础上增加图文 KV 前缀复用、分阶段计时和 384K 输出上限。模型和运行环境需单独准备。此仓库为脱敏后的工程快照，未包含任何在线凭证、原始请求、运行日志、数据库、训练数据、设备唯一标识或机器目录。
+
+## 图文前缀复用
+
+追加一张图片时，保留上一轮中完全相同的前缀。第一张图片的内容、位置或长度变化时，整段重新计算。后续图片使用完整媒体摘要和相对位置核对 256-token 缓存页。账号独立隔离。仅在受支持的 Python 显存缓存树上启用，分层缓存、未支持的媒体类型和不完整的位置元数据沿用原有隔离逻辑。
+
+| 并发 | 冷输入首字 | 追加图片首字 | 冷输入每路解码 | 追加图片每路解码 |
+|---|---:|---:|---:|---:|
+| 1 | 1.356 秒 | 0.173 秒 | 249.4 t/s | 306.1 t/s |
+| 4 | 3.692 秒 | 0.340 秒 | 64.0 t/s | 202.6 t/s |
+| 8 | 6.743 秒 | 0.528 秒 | 36.1 t/s | 133.5 t/s |
+
+[合成图文测试汇总](results/mm-prefix.csv)取同一引擎、每路 23,393 个输入 token、最多 192 个生成 token，开启 Max 思考，温度和 top_p 均为 1。两张图预热后追加第三张，命中 23,040 个 token，新增 353 个。冷对照使用独立的空缓存。表中是各场景单批中位数，首字含思考，不含网关排队。结果不能外推为满窗口或日常流量的保证。
 
 ## 版本关系
 
@@ -8,7 +20,8 @@
 |---|---|---|
 | k | SGLang 上游 | SM120 共享专家原生算子、PCIe IPC 通信、长上下文稀疏索引、分层 Engram、前缀检查点与调度 |
 | h | k | mHC 混合统计优化、单路固定验证和多人自适应预算 |
-| managed | h | 生产分支，统一 Python 树、按命名空间统计和定向 KV 前缀淘汰、图片前缀归属、八卡一致性检查 |
+| managed | h | 上一版，统一 Python 树、按命名空间统计和定向 KV 前缀淘汰、图片前缀归属、八卡一致性检查 |
+| mm-prefix | managed | 当前版本。首图隔离与按页匹配，DSPARK、账号级 KV 管理、预填充和解码计时 |
 | dual | h | 独立单路目标 CUDA Graph、元数据提前准备、主存分片预读、整数页索引融合和专家重排 |
 | night | dual | 专家相加与 TP8 AllReduce 融合、SM120 输入打包、不同草稿长度的对照 |
 
@@ -26,8 +39,8 @@ git clone --no-checkout https://github.com/sgl-project/sglang.git ../sglang-sour
 uv venv --python 3.12 .venv
 source .venv/bin/activate
 uv pip install -r requirements.lock
-export TREE="$(realpath -m ../sglang-managed)"
-python restore.py managed ../sglang-source "$TREE"
+export TREE="$(realpath -m ../sglang-mm-prefix)"
+python restore.py mm-prefix ../sglang-source "$TREE"
 export CUDA_HOME="$VIRTUAL_ENV/lib/python3.12/site-packages/nvidia/cu13"
 export PATH="$CUDA_HOME/bin:$PATH"
 export LD_LIBRARY_PATH="$CUDA_HOME/lib:${LD_LIBRARY_PATH:-}"
@@ -50,10 +63,30 @@ CHECK_ONLY=1 ./serve.sh
 
 ## 配置、验证与边界
 
-- [profiles](profiles) 保存模型运行参数、SPS 成本表和专家位置映射。单请求最大总长度 1,048,576，输出服务上限 131,072，总 KV 预算 8,388,608，最多 32 路。原始 MXFP4 专家和 MXFP8 激活，第 1 层 Engram 在显存，第 14 层按八卡分片放在系统内存。HiCache 内存与 SSD 分级卸载关闭。
-- managed 的接口只供可信本地网关调用。认证文件位置已参数化。网关应按账号生成随机独立的 64 位十六进制字符串，覆盖客户端的 cache_salt。统计键为该字符串的 SHA-256 十六进制摘要。管理请求使用引擎的 set_internal_state 接口，同时校验 Bearer 与 X-KV-Control。以 portal_kv:stats 请求汇总，portal_kv:加摘要请求定向清理，操作仅在引擎空闲时执行。严禁把管理接口或管理凭证暴露给普通客户端。
+- [profiles](profiles) 保存模型运行参数、SPS 成本表和专家位置映射。单请求最大总长度 1,048,576，mm-prefix 输出服务上限 393,216，旧版本为 131,072，总 KV 预算 8,388,608，最多 32 路。原始 MXFP4 专家和 MXFP8 激活，第 1 层 Engram 在显存，第 14 层按八卡分片放在系统内存。HiCache 内存与 SSD 分级卸载关闭。
+- managed 和 mm-prefix 的管理接口只供可信本地网关调用。认证文件位置已参数化。网关应按账号生成随机独立的 64 位十六进制字符串，覆盖客户端的 cache_salt。统计键为该字符串的 SHA-256 十六进制摘要。管理请求使用引擎的 set_internal_state 接口，同时校验 Bearer 与 X-KV-Control。以 portal_kv:stats 请求汇总，portal_kv:加摘要请求定向清理，操作仅在引擎空闲时执行。严禁把管理接口或管理凭证暴露给普通客户端。
 - [tools/probe.py](tools/probe.py) 在空闲测试机上进行开思考的 1、4、8 路中文流式抽测。可指定 --rows 2000 和 --tokens 512。输入为临时合成，仅输出计数和速度。该抽测不复用原评测对话。tools/score.py 保留历史评分逻辑，原始输入和逐请求记录未上传，不能从汇总表反推完整评测过程。
-- 归档校验从干净的上游对象分别还原五个版本，每版对照超过 12,000 个文件。managed 以参数化后的管理密钥路径比较。原生共享专家库重编译后通过 4,723,904 个合成输出值的逐位对照。已进行还原版启动参数解析，未在全新机器上下载权重重跑八卡全套测试。
+- 归档校验从干净的上游对象分别还原六个版本，每版对照超过 12,000 个文件。managed 和 mm-prefix 以参数化后的管理密钥路径比较。原生共享专家库重编译后通过 4,723,904 个合成输出值的逐位对照。已进行还原版启动参数解析，未在全新机器上下载权重重跑八卡全套测试。
+
+## 验证 mm-prefix
+
+在本仓库根目录和已还原的虚拟环境中运行。前两项使用真实的 Python 缓存树和合成输入，检查分支、跨页、短标识碰撞、账号隔离和定向清理。
+
+```bash
+export PYTHONPATH="$TREE/python"
+export SGLANG_UNIFIED_RADIX_TREE_CORE_BACKEND=python
+CUDA_VISIBLE_DEVICES="" python -B tools/mm_prefix/fuzz_tree.py
+CUDA_VISIBLE_DEVICES="" python -B tools/mm_prefix/test_eviction.py
+```
+
+在已启动的独立测试实例上运行下面的脚本。使用与启动服务相同的 PORT，默认 30000。第一项核对追加、替换、调序和切换隔离值，第二项依次测试 1、4、8 路。
+
+```bash
+python -B tools/mm_prefix/probe_anchor.py after
+python -B tools/mm_prefix/compare_batch.py
+```
+
+最终版本的 9 项色卡检查均通过。试验版本出现过调序识别错误，原版使用独立空缓存时也曾复现。保留首图变化时全量重算的保护，少数样本不能证明所有输入的数值等效。可信调用方可设置 `portal_timing=true`，在单候选的 usage 中取得预填充和解码计时。还原归档已验证 CPU 测试与启动参数，表中 GPU 成绩来自原部署。
 
 ## 实验分支
 

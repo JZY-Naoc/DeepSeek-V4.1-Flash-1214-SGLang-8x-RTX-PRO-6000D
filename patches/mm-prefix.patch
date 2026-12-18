@@ -1,0 +1,284 @@
+--- a/python/sglang/srt/entrypoints/openai/protocol.py
++++ b/python/sglang/srt/entrypoints/openai/protocol.py
+@@ -254,6 +254,7 @@
+
+
+ class UsageInfo(BaseModel):
++    portal_timing: Optional[dict] = Field(default=None, exclude_if=lambda v: v is None)
+     prompt_tokens: int = 0
+     total_tokens: int = 0
+     completion_tokens: Optional[int] = 0
+@@ -974,6 +975,7 @@
+
+
+ class ChatCompletionRequest(PDRoutingFields):
++    portal_timing: bool = False
+     _response_parser_prefix: str = PrivateAttr(default="")
+     _response_parser_grammar_start: Optional[str] = PrivateAttr(default=None)
+     _response_parser_json_response_format: bool = PrivateAttr(default=False)
+--- a/python/sglang/srt/entrypoints/openai/serving_chat.py
++++ b/python/sglang/srt/entrypoints/openai/serving_chat.py
+@@ -2792,6 +2792,8 @@
+                         if idx % request.n == 0
+                     ),
+                 )
++                if request.portal_timing and request.n == 1:
++                    usage.portal_timing = _portal_timing(content["meta_info"])
+                 usage_chunk = ChatCompletionStreamResponse(
+                     id=wire.response_id(content["meta_info"]["id"]),
+                     created=created,
+@@ -3096,6 +3098,8 @@
+             ),
+         )
+
++        if request.portal_timing and request.n == 1:
++            usage.portal_timing = _portal_timing(ret[0]["meta_info"])
+         return ChatCompletionResponse(
+             id=wire.response_id(ret[0]["meta_info"]["id"]),
+             created=created,
+@@ -3962,3 +3966,9 @@
+             )
+
+         return None
++
++
++def _portal_timing(meta):
++    return {name:meta.get(name) for name in (
++        "portal_prefill_s","portal_decode_s","prompt_tokens","cached_tokens",
++        "completion_tokens","num_retractions")}
+--- a/python/sglang/srt/managers/schedule_batch.py
++++ b/python/sglang/srt/managers/schedule_batch.py
+@@ -571,6 +571,7 @@
+         self.extra_key = extra_key
+         self.cache_salt = cache_salt or None
+         self._user_cache_salt = self.cache_salt
++        self.page_media = None
+         self.lora_id = lora_id
+         self.routing_key = routing_key
+
+@@ -1010,6 +1011,43 @@
+             self.multimodal_inputs.merge(image_inputs)
+         self.bind_multimodal_cache_namespace()
+
++    def enable_page_media(self, cache):
++        """Local GPU-only Python tree. Keep the whole-request salt for all other paths."""
++        import os
++
++        self.page_media = None
++        if os.getenv("KM_MM_PREFIX") != "1" or self.session is not None:
++            return
++        from sglang.srt.mem_cache.unified_cache.unified_tree_core import UnifiedTreeCore
++
++        core = getattr(cache, "tree_core", None)
++        if (type(core) is not UnifiedTreeCore or core.page_size != 256
++                or core.enable_hicache or core.enable_storage or core.enable_external_cache_linker
++                or core.kv_events.enabled or getattr(cache, "linker", None) is not None):
++            return
++        items = self.multimodal_inputs.mm_items if self.multimodal_inputs else None
++        if not items:
++            return
++        spans = []
++        ids = self.origin_input_ids
++        for item in items:
++            if item.modality != Modality.IMAGE or not item.offsets:
++                return
++            for start, last in item.offsets:
++                end = last + 1
++                if not (0 <= start < end <= len(ids)) or (spans and start < spans[-1][1]):
++                    return
++                if list(ids[start:end]) != item.padding_sequence(end - start):
++                    return
++                spans.append((start, end, item.cache_key))
++        # Keep user isolation and portal_kv ownership, separating these keys
++        # from both plain text and legacy sglang-mm-v1:<digest> requests.
++        # Anchor on the first image. A changed first image or a new ordering
++        # starting with different pixels must use a fully cold branch.
++        root = structured_digest(("page-v3", self._user_cache_salt, spans[0])).hex()
++        salt = "sglang-mm-v1:" + root + (":" + self._user_cache_salt if self._user_cache_salt else "")
++        self.page_media = (salt, tuple(spans))
++
+     def bind_multimodal_cache_namespace(self) -> None:
+         """Protect KV lookup with full identities, not partial pad-token matches.
+
+@@ -1018,6 +1056,7 @@
+         to the ordered media identities. This deliberately gives up text-prefix
+         sharing across different media while preserving same-media reuse.
+         """
++        self.page_media = None
+         if self.multimodal_inputs is not None and self.multimodal_inputs.mm_items:
+             identities = tuple(
+                 item.cache_key for item in self.multimodal_inputs.mm_items
+--- a/python/sglang/srt/managers/scheduler.py
++++ b/python/sglang/srt/managers/scheduler.py
+@@ -3654,6 +3654,7 @@
+                     req.origin_input_ids, image_inputs, self.pad_input_ids_func
+                 )
+             req.extend_image_inputs(image_inputs)
++            req.enable_page_media(self.tree_cache)
+             # the request now owns cleanup, including rejection after padding
+             mm_cleanup.pop_all()
+             self._maybe_compute_mrope_positions(req)
+--- a/python/sglang/srt/mem_cache/common.py
++++ b/python/sglang/srt/mem_cache/common.py
+@@ -152,6 +152,7 @@
+         extra_key=req.extra_key,
+         limit=key_limit,
+         cache_salt=req.cache_salt,
++        page_media=getattr(req, "page_media", None),
+     )
+
+
+--- a/python/sglang/srt/mem_cache/radix_cache.py
++++ b/python/sglang/srt/mem_cache/radix_cache.py
+@@ -60,7 +60,7 @@
+ class RadixKey:
+     """is_bigram=True: token_ids holds raw tokens (N+1 for N bigrams); slices share one boundary token."""
+
+-    __slots__ = ("token_ids", "extra_key", "cache_salt", "is_bigram", "limit")
++    __slots__ = ("token_ids", "extra_key", "cache_salt", "is_bigram", "limit", "media")
+
+     def __init__(
+         self,
+@@ -69,12 +69,16 @@
+         is_bigram: bool = False,
+         limit: Optional[int] = None,
+         cache_salt: Optional[str] = None,
++        page_media=None,
+     ):
+         # token ids sequence (raw ints in both modes)
+         self.token_ids = token_ids
+         # Namespaces the tree and storage; KV events see only its LoRA name.
+         self.extra_key = extra_key
+         # Namespaces the tree, storage and KV events.
++        self.media = ()
++        if page_media is not None:
++            cache_salt, self.media = page_media
+         self.cache_salt = cache_salt or None
+         # bigram view over token_ids: length = max(0, len(token_ids) - 1)
+         self.is_bigram = is_bigram
+@@ -113,6 +117,14 @@
+             for i in range(n):
+                 yield t[i]
+
++    def _media_in(self, start, end):
++        # Retain original bounds relative to the view (including a negative
++        # start for images spanning pages). Never truncate the 32-byte ID.
++        if not self.media or start >= end:
++            return ()
++        return tuple((lo - start, hi - start, identity)
++                     for lo, hi, identity in self.media if lo < end and hi > start)
++
+     def __getitem__(self, idx: Union[int, slice]) -> RadixKey:
+         # Normalize int -> 1-element slice so the rest handles one shape.
+         if isinstance(idx, int):
+@@ -125,6 +137,10 @@
+         if step != 1:
+             raise ValueError("RadixKey slice step must be 1")
+
++        media = None
++        if self.media:
++            raw_stop = stop + int(self.is_bigram and stop > start)
++            media = (self.cache_salt, self._media_in(start, raw_stop))
+         if self.is_bigram:
+             # bigrams [start, stop) span raw tokens [start, stop + 1);
+             # empty slice -> empty raw tokens (not a dangling boundary token).
+@@ -134,11 +150,13 @@
+                 self.extra_key,
+                 is_bigram=True,
+                 cache_salt=self.cache_salt,
++                page_media=media,
+             )
+         return RadixKey(
+             self.token_ids[start:stop],
+             self.extra_key,
+             cache_salt=self.cache_salt,
++            page_media=media,
+         )
+
+     def __repr__(self) -> str:
+@@ -190,6 +208,18 @@
+         t0, t1 = self.token_ids, other.token_ids
+         assert type(t0) is type(t1), (type(t0), type(t1))
+         n = min(self._raw_len(), other._raw_len() - offset)
++
++        if self.media or other.media:
++            # A short pad sequence can collide. Treat the first unequal media
++            # span as a raw-token divergence, then apply normal page flooring.
++            left = self._media_in(0, n)
++            right = other._media_in(offset, offset + n)
++            for i in range(max(len(left), len(right))):
++                a = left[i] if i < len(left) else None
++                b = right[i] if i < len(right) else None
++                if a != b:
++                    n = max(0, min(a[0] if a else n, b[0] if b else n))
++                    break
+
+         # Exponential search for the first diverging token: gallop in doubling
+         # windows (one C-level slice compare each), then binary-search the window
+@@ -243,6 +273,10 @@
+             plain = (
+                 t[offset] if page_size == 1 else tuple(t[offset : offset + page_size])
+             )
++        if self.media:
++            spans = self._media_in(offset, offset + page_size + int(self.is_bigram))
++            if spans:
++                return ((self.extra_key, self.cache_salt), plain, spans)
+         if self.cache_salt is not None:
+             return ((self.extra_key, self.cache_salt), plain)
+         return plain if self.extra_key is None else (self.extra_key, plain)
+--- a/python/sglang/srt/mem_cache/unified_radix_cache.py
++++ b/python/sglang/srt/mem_cache/unified_radix_cache.py
+@@ -737,6 +737,7 @@
+             req.extra_key,
+             is_bigram=self.tree_core.is_eagle,
+             cache_salt=req.cache_salt,
++            page_media=getattr(req, "page_media", None),
+         ).page_aligned(self.page_size)
+         return self.linker.skip_offload_prefix(len(skip_key))
+
+@@ -1652,6 +1653,7 @@
+             req.extra_key,
+             is_bigram=self.tree_core.is_eagle,
+             cache_salt=req.cache_salt,
++            page_media=getattr(req, "page_media", None),
+         )
+
+         if (
+@@ -1739,6 +1741,7 @@
+             req.extra_key,
+             is_bigram=self.tree_core.is_eagle,
+             cache_salt=req.cache_salt,
++            page_media=getattr(req, "page_media", None),
+         ).page_aligned(self.page_size)
+         if (
+             len(self._components_tuple) == 1
+@@ -1857,6 +1860,7 @@
+             req.extra_key,
+             is_bigram=self.tree_core.is_eagle,
+             cache_salt=req.cache_salt,
++            page_media=getattr(req, "page_media", None),
+         )
+         if envs.SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS.get():
+             for comp in self._components_tuple:
+--- a/python/sglang/srt/observability/req_time_stats.py
++++ b/python/sglang/srt/observability/req_time_stats.py
+@@ -667,6 +667,8 @@
+     forward_entry_time: Optional[float] = None
+     prefill_finished_time: Optional[float] = None
+     queue_time: float = 0.0
++    portal_prefill_s: Optional[float] = None
++    portal_decode_s: Optional[float] = None
+
+     def to_meta_info(self) -> Dict[str, float]:
+         return {
+@@ -757,6 +759,10 @@
+             queue_time=self.get_queueing_time(),
+             forward_entry_time=_stamped_realtime(self.forward_entry_time),
+             prefill_finished_time=_stamped_realtime(self.prefill_finished_time),
++            portal_prefill_s=(self.prefill_finished_time - self.forward_entry_time)
++                if self.prefill_finished_time > self.forward_entry_time > 0 else None,
++            portal_decode_s=(self.completion_time - self.prefill_finished_time)
++                if self.completion_time > self.prefill_finished_time > 0 else None,
+             storage_prefetch_wait=_finished_wait(
+                 self.storage_prefetch_wait_s, self._storage_prefetch_wait
+             ),
