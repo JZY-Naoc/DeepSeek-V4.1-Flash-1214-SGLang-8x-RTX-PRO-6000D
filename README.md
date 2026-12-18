@@ -1,6 +1,10 @@
-# 8 × NVIDIA RTX PRO 6000D · SM120 推理优化存档
+# DeepSeek-V4.1-Flash-1214 · SGLang on 8 × NVIDIA RTX PRO 6000D
 
-原始 DeepSeek V4.1 Flash 1214 权重，单机八张 RTX PRO 6000D，TP8 / EP4。当前版本 `mm-prefix` 在 H 与 managed 基础上增加图文 KV 前缀复用、分阶段计时和 384K 输出上限。模型和运行环境需单独准备。此仓库为脱敏后的工程快照，未包含任何在线凭证、原始请求、运行日志、数据库、训练数据、设备唯一标识或机器目录。
+Run DeepSeek V4.1 Flash 1214 on eight RTX PRO 6000D GPUs with SGLang. Includes SM120 kernels, TP8 / EP4 inference, DSPARK speculative decoding, multimodal KV cache reuse and reproducible benchmarks.
+
+这套补丁用于在单机 8 张 RTX PRO 6000D 上部署 DeepSeek V4.1 Flash 1214，支持 1M 上下文、图文前缀缓存和投机解码。当前版本为 `mm-prefix`，保留模型原始权重精度。可从[还原步骤](#还原当前生产版本)开始，也可以先查看[性能测试](#图文前缀复用)。
+
+这是独立社区项目。源码补丁、脚本与测试按 [Apache-2.0](LICENSE) 开源，模型权重及外部依赖须自行取得，遵循各自许可。仓库只包含工程文件、合成测试和汇总指标。
 
 ## 图文前缀复用
 
