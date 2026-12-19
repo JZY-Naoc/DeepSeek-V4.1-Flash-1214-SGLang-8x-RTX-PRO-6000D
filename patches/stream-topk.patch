@@ -1,0 +1,618 @@
+--- /dev/null
++++ b/python/sglang/srt/entrypoints/openai/exact_1214.py
+@@ -0,0 +1,68 @@
++"""One-shot CPU handoff between the token-count and generation paths."""
++import os, re, time, threading, asyncio
++from collections import OrderedDict
++from contextvars import ContextVar
++from array import array
++import orjson
++preflight = ContextVar("km_counting", default=False)
++class Handoff:
++    def __init__(self, budget=96<<20, ttl=45):
++        self.limit, self.ttl = budget,ttl
++        self.entries=OrderedDict()
++        self.lock=threading.Lock()
++        self.used=self.reused=self.puts=0
++        self.timer=None
++    def _evict(self):
++        _,(_,_,charge)=self.entries.popitem(last=False)
++        self.used-=charge
++    def _expire(self):
++        now=time.monotonic()
++        while self.entries and next(iter(self.entries.values()))[0] <= now:
++            self._evict()
++    def _schedule(self):
++        if self.entries and self.timer is None:
++            try:loop=asyncio.get_running_loop()
++            except RuntimeError:return
++            self.timer=loop.call_later(max(.01,next(iter(self.entries.values()))[0]-time.monotonic()),self.reap)
++    def reap(self):
++        with self.lock:
++            self.timer=None
++            self._expire()
++            self._schedule()
++    def key(self,spec,owner,body,task,budget):
++        if (os.getenv('KM_HANDOFF')!='1' or spec!='dsv41' or task is not None or
++                not isinstance(owner,str) or not re.fullmatch('[a-f0-9]{64}',owner)
++                or body.get('response_format') or body.get('continue_final_message')
++                or not all(isinstance(m.get('content'),str) and not m.get('content_blocks')
++                           for m in body['messages'])):return None
++        try: raw=orjson.dumps(body)
++        except (TypeError,ValueError):return None
++        if not 8192<=len(raw)<=12<<20:return None
++        return (owner,spec,budget,raw)
++    def save(self,key,ids):
++        if key is None:return
++        a=array('i',ids)
++        charge=len(key[-1])+len(a)*a.itemsize+1024
++        if charge>self.limit:return
++        with self.lock:
++            self._expire()
++            if key in self.entries:return
++            while self.used+charge>self.limit:self._evict()
++            self.entries[key]=(time.monotonic()+self.ttl,a,charge)
++            self.used+=charge
++            self.puts+=1
++            self._schedule()
++    def take(self,key):
++        if key is None:return None
++        with self.lock:
++            self._expire()
++            hit=self.entries.pop(key,None)
++            if not hit:return None
++            self.used-=hit[2]
++            self.reused+=1
++            n=self.reused
++        if n==1 or n%20==0:
++            import logging
++            logging.getLogger(__name__).info("KM handoff hits=%d",n)
++        return hit[1].tolist()
++cache=Handoff()
+--- a/python/sglang/srt/entrypoints/openai/serving_deepseek_recipe.py
++++ b/python/sglang/srt/entrypoints/openai/serving_deepseek_recipe.py
+@@ -153,6 +153,7 @@
+         prompt_ids = self._encode(
+             body,
+             effort=request.reasoning_effort,
++            span_owner=getattr(request, "cache_salt", None),
+             task=request.task,
+             image_urls=image_urls,
+         )
+@@ -166,6 +167,7 @@
+         body: dict[str, Any],
+         *,
+         effort: Union[str, int, float, None],
++        span_owner: Optional[str] = None,
+         task: Optional[str] = None,
+         image_urls: Optional[list[str]] = None,
+     ) -> list[int]:
+@@ -181,9 +183,18 @@
+             budget = parse_effort_budget(effort)
+         elif effort is not None:
+             body["reasoning_effort"] = effort
+-        return self.deepseek_recipe.encode(
+-            body, task=task, effort_budget=budget, image_urls=image_urls
+-        )
++        from .exact_1214 import cache, preflight
++        key=cache.key(self._spec,span_owner,body,task,budget)
++        if not preflight.get():
++            previous=cache.take(key)
++            if previous is not None:
++                return previous
++        ids=self.deepseek_recipe.encode(
++            body, task=task, effort_budget=budget, image_urls=image_urls, span_owner=span_owner
++        )
++        if preflight.get() and not image_urls:
++            cache.save(key,ids)
++        return ids
+
+     def parse_chat_response(
+         self,
+--- a/python/sglang/srt/entrypoints/openai/serving_tokenize.py
++++ b/python/sglang/srt/entrypoints/openai/serving_tokenize.py
+@@ -115,9 +115,12 @@
+                 )
+
+         is_multimodal = self.tokenizer_manager.model_config.is_multimodal
+-        processed_messages = self.chat_serving._process_messages(
+-            chat_request, is_multimodal
+-        )
++        from .exact_1214 import preflight
++        flag = preflight.set(True)
++        try:
++            processed_messages = self.chat_serving._process_messages(chat_request, is_multimodal)
++        finally:
++            preflight.reset(flag)
+
+         prompt_ids = processed_messages.prompt_ids
+         if isinstance(prompt_ids, list) and (
+--- /dev/null
++++ b/python/sglang/srt/km_fusion.py
+@@ -0,0 +1,98 @@
++"""SM120 expert communication fusion. Same sum order, same scale and explicit BF16 boundary."""
++from pathlib import Path
++from functools import lru_cache
++import os,ctypes as ct,logging,json
++import torch
++log=logging.getLogger(__name__)
++P,I,L=ct.c_void_p,ct.c_int,ct.c_int64
++@lru_cache(None)
++def dll(name):
++    return ct.CDLL(str(Path(__file__).with_name(name+'.so')))
++@lru_cache(None)
++def mergefn():
++    fn=dll('km_merged').merge
++    fn.restype=I
++    fn.argtypes=[P,P,ct.c_float,P,L,P,I,I,I,I,P]
++    return fn
++@lru_cache(None)
++def ipc_table():
++    return {int(k):tuple(v) for k,v in json.loads((Path(os.environ['KM_EXACT_TRIAL'])/'admitted.json').read_text()).items()}
++@lru_cache(None)
++def note(label,layout):
++    log.info("KM %s active layout=%s",label,layout)
++def merged(ws,routed,shared,alpha,cfg):
++    assert ws.max_numel==819200 and ws.max_blocks==128 and ws.world_size==8 and len(ws._ipc_ptrs)==8
++    peers=(L*8)(*ws._ipc_ptrs)
++    ws._check_stream()
++    out=torch.empty_like(routed)
++    rc=mergefn()(routed.data_ptr(),shared.data_ptr(),alpha,out.data_ptr(),routed.numel(),peers,ws.rank,cfg.blocks,cfg.threads,int(cfg.variant),torch.cuda.current_stream().cuda_stream)
++    if rc:raise RuntimeError(f'fused PCIe launch error {rc}')
++    return out
++def merge_reduce(pieces):
++    routed,shared=pieces.routed,pieces.shared
++    if (not isinstance(routed,torch.Tensor) or shared is None or pieces.shared_is_replicated
++        or type(pieces).__name__!='MoEOutput' or type(pieces.experts.quant_method).__name__!='Mxfp4FlashinferCutlassMoEMethod'
++        or routed.ndim!=2 or routed.shape[1]!=5120 or routed.shape!=shared.shape
++        or shared.dtype!=torch.bfloat16 or routed.dtype!=shared.dtype or routed.device!=shared.device
++        or not routed.is_contiguous() or not shared.is_contiguous()
++        or not routed.is_cuda or routed.data_ptr()%16 or shared.data_ptr()%16):return None
++    m=routed.shape[0]
++    allowed=ipc_table().get(m)
++    if not allowed:return None
++    alpha=1.0 if pieces.experts.should_fuse_routed_scaling_factor_in_topk else float(pieces.routed_scaling_factor)
++    if alpha not in (1.,1.5):return None
++    from sglang.srt.layers.moe.utils import should_skip_post_experts_all_reduce,can_merge_post_experts_all_reduce
++    from sglang.srt.distributed.parallel_state import get_tp_group
++    if not can_merge_post_experts_all_reduce() or any(should_skip_post_experts_all_reduce(is_tp_path=v) for v in (True,False)):return None
++    group=get_tp_group()
++    if group.world_size!=8 or group._resolve_outplace_all_reduce_method(routed)!='pcie_ipc':return None
++    comm=group.pcie_ipc_comm
++    ws=comm._workspace
++    if ws.max_numel!=819200 or ws.max_blocks!=128:return None
++    stream=torch.cuda.current_stream()
++    if comm._bound_stream is None or stream!=comm._bound_stream:
++        ws.rebind_stream()
++        comm._bound_stream=stream
++    cfg=ws.tuned_launch_config(routed)
++    if cfg is None or (int(cfg.variant),cfg.blocks,cfg.threads)!=allowed:return None
++    note('expert-reduce',(m,alpha,allowed))
++    return merged(ws,routed,shared,alpha,cfg)
++
++@lru_cache(None)
++def kernels():
++    a=dll('km_pages').to_pages
++    a.argtypes=[P,P,P,I,P,P,P,I,P,I,I,I,P]
++    a.restype=I
++    b=dll('km_pages').block_max
++    b.argtypes=[P,P,P,I,I,P]
++    b.restype=I
++    return a,b
++def dispatch(scores,lens,req,mapping,out,blocks,width,k,count):
++    m,n=scores.shape
++    if (m<1 or m>160 or n<512 or k!=512 or count!=2048 or width>=1<<22 or not 512<=width<=mapping.shape[1]
++            or scores.dtype!=torch.float32 or not scores.is_contiguous() or not scores.is_cuda or scores.data_ptr()%16
++            or mapping.dtype!=torch.int32 or out.dtype!=torch.int32 or mapping.stride(1)!=1 or out.stride(1)!=1
++            or out.shape[1]!=512 or out.shape[0]<m or lens.numel()!=m or req.numel()!=m
++            or (blocks is None and (n!=width or n%8!=0))
++            or (blocks is not None and (blocks.dtype!=torch.int32 or blocks.shape[0]!=m or blocks.shape[1]*8!=n))):
++        return None
++    pages,maxima=kernels()
++    req=req.to(torch.int32).contiguous()
++    lens=lens.to(torch.int64).contiguous()
++    stream=torch.cuda.current_stream().cuda_stream
++    if blocks is None:
++        maxv=torch.empty((m,n//8),device=scores.device,dtype=torch.float32)
++        rc=maxima(scores.data_ptr(),maxv.data_ptr(),lens.data_ptr(),n//8,m,stream)
++        if rc:raise RuntimeError(f'block max error {rc}')
++        top=maxv.topk(min(count,n//8),dim=-1)
++        chosen=top.indices.to(torch.int32).masked_fill_(~(top.values>-torch.inf),-1)
++    else:
++        blocks=blocks.contiguous()
++        chosen=blocks
++    top=scores.topk(k,dim=-1,sorted=False)
++    rc=pages(top.indices.data_ptr(),top.values.data_ptr(),blocks.data_ptr() if blocks is not None else None,
++             blocks.shape[1] if blocks is not None else 0,lens.data_ptr(),req.data_ptr(),mapping.data_ptr(),
++             mapping.stride(0),out.data_ptr(),out.stride(0),width,m,stream)
++    if rc:raise RuntimeError(f'index map error {rc}')
++    note('index-fused',(blocks is None,m,n))
++    return chosen
+--- /dev/null
++++ b/python/sglang/srt/km_topk.py
+@@ -0,0 +1,56 @@
++from functools import lru_cache
++from pathlib import Path
++import ctypes as ct
++import torch
++@lru_cache(None)
++def load():
++    fn=ct.CDLL(str(Path(__file__).with_name("libkm_topk.so"))).stream_topk
++    p,i=ct.c_void_p,ct.c_int
++    fn.argtypes=[p,p,i,i,i,p,p,p,p,p]
++    fn.restype=i
++    return fn
++def stream(scores,lens,groups):
++    m,w=scores.shape
++    assert scores.dtype==torch.float32 and scores.is_contiguous() and scores.is_cuda and lens.numel()==m
++    lens=lens.long().contiguous()
++    assert scores.device==lens.device
++    scratch=torch.empty((m,groups,256),dtype=torch.int32,device=scores.device)
++    limits=torch.empty((m,2),dtype=torch.int32,device=scores.device)
++    count=torch.empty((m,groups,2),dtype=torch.int32,device=scores.device)
++    result=torch.empty((m,512),dtype=torch.long,device=scores.device)
++    rc=load()(scores.data_ptr(),lens.data_ptr(),w,m,groups,scratch.data_ptr(),limits.data_ptr(),count.data_ptr(),result.data_ptr(),torch.cuda.current_stream().cuda_stream)
++    if rc:raise RuntimeError('streaming topk launch '+str(rc))
++    return result
++@lru_cache(None)
++def groups_for():
++    import os,json
++    return {int(k):v for k,v in json.loads((Path(os.environ['KM_EXACT_TRIAL'])/'topk.json').read_text()).items()}
++def topk_pages(scores,lens,width,k,count,req,mapping):
++    # Input is produced by compact.py's exact BF16-rounded scorer.
++    m,n=scores.shape
++    if k!=512 or width<=126976 or width>2097152 or width!=n or not scores.is_contiguous() or scores.dtype!=torch.float32:return None
++    groups=groups_for().get(m)
++    if groups is None:return None
++    from sglang.srt.km_fusion import note
++    from sglang.kernels.ops.attention.dsv4.candidate_blocks import select_candidate_block_ids
++    note('streaming',(m,n,groups))
++    chosen=maximum8(scores,lens,count)
++    idx=stream(scores,lens,groups)
++    page=mapping[req[:,None],idx]
++    return chosen,torch.where(idx<lens[:,None],page,-1).to(torch.int32)
++@lru_cache(None)
++def blocklib():
++    fn=ct.CDLL(str(Path(__file__).with_name('libkm_block.so'))).max8
++    fn.argtypes=[ct.c_void_p,ct.c_void_p,ct.c_void_p,ct.c_int,ct.c_int,ct.c_void_p]
++    fn.restype=ct.c_int
++    return fn
++def maximum8(scores,lens,count):
++    m,n=scores.shape
++    assert scores.is_contiguous() and scores.dtype==torch.float32 and scores.is_cuda
++    length=lens.flatten().long().contiguous()
++    assert length.numel()==m and length.device==scores.device
++    values=torch.empty((m,(n+7)//8),dtype=torch.float32,device=scores.device)
++    rc=blocklib()(scores.data_ptr(),length.data_ptr(),values.data_ptr(),n,m,torch.cuda.current_stream().cuda_stream)
++    if rc:raise RuntimeError('max8 error '+str(rc))
++    top=values.topk(min(count,values.shape[-1]),dim=-1)
++    return top.indices.int().masked_fill_(~(top.values>-torch.inf),-1)
+--- a/python/sglang/srt/layers/attention/dsv4/v41_indexer/compact.py
++++ b/python/sglang/srt/layers/attention/dsv4/v41_indexer/compact.py
+@@ -81,11 +81,29 @@
+     w=indexer.head_weights(inputs.x)
+     table=backend.token_to_kv_pool.get_index_k_with_scale_buffer(inputs.layer_id)
+     lens=pos+1
+-    if blocks is None and q.shape[0]%2==0:
++    kind="consumer" if blocks is not None else ("solo" if q.shape[0]%2 else "pairs")
++    layouts={'pairs': 1, 'solo': 1, 'consumer': 1}
++    if kind in layouts:
++        from . import km_logits
++        from sglang.srt.km_fusion import note
++        note("mapped-score",(kind,q.shape[0]))
++        scores=km_logits.run(q,w,req,lens,mapping,table,width,blocks,layouts[kind]==2)
++    elif blocks is None and q.shape[0]%2==0:
+         scores=paired(q,w,req,lens,mapping,table,width)
+     else:
+         scores=mapped_logits(q,w,req,lens,mapping,table,width,blocks)
+     k=min(indexer.index_topk,width)
++    if blocks is None:
++        from sglang.srt.km_topk import topk_pages
++        selected=topk_pages(scores,lens,width,k,backend.topk_blocks,req,mapping)
++        if selected is not None:
++            chosen,pages=selected
++            inputs.out_page_indices[:req.shape[0],:k]=pages
++            return chosen
++    from sglang.srt.km_fusion import dispatch
++    fused=dispatch(scores,lens,req,mapping,inputs.out_page_indices,blocks,width,k,backend.topk_blocks) if (blocks is not None) in (True, False) else None
++    if fused is not None:
++        return fused
+     chosen,idx=select_indices(scores,lens,k,width,blocks,backend.topk_blocks)
+     inputs.out_page_indices[:req.shape[0],:k]=selected_pages(idx,lens,width,req,mapping)
+     return chosen
+--- /dev/null
++++ b/python/sglang/srt/layers/attention/dsv4/v41_indexer/km_logits.py
+@@ -0,0 +1,203 @@
++"""Exact FP4 E2M1 -> float32 field assembly. Retain scale math, rounding and top-k."""
++import torch
++import triton
++import triton.language as tl
++
++@triton.jit
++def _e2m1_decode(code):
++    c=code.to(tl.uint32)
++    # Positive magnitudes 0, 1/2, 1, 3/2, 2, 3, 4, 6 including signed zero.
++    m=c & 7
++    bits=tl.where(m<2, m*(126<<23), (126<<23)+(m<<22)).to(tl.uint32)
++    return ((bits|((c&8)<<28)).to(tl.uint32)).to(tl.float32,bitcast=True)
++
++@triton.jit
++def _fp4_index_logits_tile(
++    q_ptr,
++    w_ptr,
++    table_ptr,
++    b,
++    slot,
++    valid,
++    page_size,
++    row_stride,
++    stride_qb,
++    stride_qh,
++    stride_wb,
++    H: tl.constexpr,
++    HALF_D: tl.constexpr,
++):
++    offs_h = tl.arange(0, H)
++    offs_i = tl.arange(0, HALF_D)
++    page = slot // page_size
++    off = slot % page_size
++    row_base = page * row_stride
++    # K payload: [BLOCK_L, HALF_D] uint8
++    pay = tl.load(
++        table_ptr
++        + row_base[:, None]
++        + off[:, None] * 64
++        + offs_i[None, :],
++        mask=valid[:, None],
++        other=0,
++    )
++    low = _e2m1_decode(pay & 0x0F)
++    high = _e2m1_decode((pay >> 4) & 0x0F)
++    # e8m0 block scales: element j uses block j // 32 -> byte i uses block i // 16.
++    sc_idx = offs_i // 16
++    exps = tl.load(
++        table_ptr
++        + row_base[:, None]
++        + page_size * 64
++        + off[:, None] * 4
++        + sc_idx[None, :],
++        mask=valid[:, None],
++        other=127,
++    )
++    scale = tl.exp2(exps.to(tl.float32) - 127.0)
++    k_low = (low * scale).to(tl.bfloat16)  # [BLOCK_L, HALF_D] elements 2i
++    k_high = (high * scale).to(tl.bfloat16)  # elements 2i+1
++
++    # queries: even / odd elements, [H, HALF_D] bf16
++    q_even = tl.load(
++        q_ptr + b * stride_qb + offs_h[:, None] * stride_qh + 2 * offs_i[None, :]
++    )
++    q_odd = tl.load(
++        q_ptr + b * stride_qb + offs_h[:, None] * stride_qh + 2 * offs_i[None, :] + 1
++    )
++
++    acc = tl.dot(q_even, tl.trans(k_low))  # [H, BLOCK_L] fp32
++    acc += tl.dot(q_odd, tl.trans(k_high))
++    # reference rounding points: bf16 dot -> relu -> * bf16 weight -> bf16 -> sum -> bf16
++    s = acc.to(tl.bfloat16).to(tl.float32)
++    s = tl.maximum(s, 0.0)
++    w = tl.load(w_ptr + b * stride_wb + offs_h).to(tl.float32)
++    s = (s * w[:, None]).to(tl.bfloat16).to(tl.float32)
++    logit = tl.sum(s, axis=0).to(tl.bfloat16).to(tl.float32)
++    logit = tl.where(valid, logit, float("-inf"))
++    return logit
++
++"""Query pairs share loads only when both positions have the same request."""
++
++@triton.jit
++def _pair(q, w, req, lens, mapping, table, out,
++          width, map_stride, page_size, page_stride, qb, wb,
++          GROUP:tl.constexpr, TILE:tl.constexpr):
++    group_start = tl.program_id(0) * GROUP
++    begin = tl.program_id(1)*TILE
++    col = begin + tl.arange(0,TILE)
++    r = group_start + tl.arange(0,GROUP)
++    length = tl.load(lens+r)
++    valid = (col[None,:]<length[:,None]) & (col[None,:]<width)
++    if tl.load(req+group_start)!=tl.load(req+group_start+1):
++        for k in tl.static_range(0,2):
++            row=group_start+k
++            n=tl.load(lens+row)
++            if begin<n:
++                current=tl.load(req+row).to(tl.int64)
++                visible=(col<n)&(col<width)
++                slots=tl.load(mapping+current*map_stride+col,mask=visible,other=0).to(tl.int64)
++                x=_fp4_index_logits_tile(q,w,table,row,slots,visible,page_size,page_stride,qb,128,wb,32,64)
++                tl.store(out+row*width+col,x,mask=col<width)
++            else:
++                tl.store(out+row*width+col,-float("inf"),mask=col<width)
++    elif begin < tl.max(length,axis=0):
++        rid = tl.load(req + group_start).to(tl.int64)
++        active = col < tl.minimum(tl.max(length,axis=0),width)
++        slot = tl.load(mapping + rid*map_stride + col, mask=active, other=0).to(tl.int64)
++        pg = slot//page_size
++        off = slot%page_size
++        b = pg*page_stride
++        i = tl.arange(0,64)
++        pay=tl.load(table+b[:,None]+off[:,None]*64+i[None,:],mask=active[:,None],other=0)
++        ex=tl.load(table+b[:,None]+page_size*64+off[:,None]*4+(i[None,:]//16),mask=active[:,None],other=127)
++        scale=tl.exp2(ex.to(tl.float32)-127.)
++        lo=(_e2m1_decode(pay&15)*scale).to(tl.bfloat16)
++        hi=(_e2m1_decode(pay>>4)*scale).to(tl.bfloat16)
++        h=tl.arange(0,GROUP*32)
++        qbase=q+group_start*qb+h[:,None]*128+2*i[None,:]
++        qe=tl.load(qbase)
++        qo=tl.load(qbase+1)
++        acc=tl.dot(qe,tl.trans(lo))
++        acc+=tl.dot(qo,tl.trans(hi))
++        val=tl.maximum(acc.to(tl.bfloat16).to(tl.float32),0.)
++        weights=tl.load(w+group_start*wb+h).to(tl.float32)
++        val=(val*weights[:,None]).to(tl.bfloat16).to(tl.float32)
++        scores=tl.sum(tl.reshape(val,(GROUP,32,TILE)),axis=1).to(tl.bfloat16).to(tl.float32)
++        scores=tl.where(valid,scores,-float("inf"))
++        tl.store(out+r[:,None]*width+col[None,:],scores,mask=col[None,:]<width)
++    else:
++        tl.store(out+r[:,None]*width+col[None,:],-float("inf"),mask=col[None,:]<width)
++
++def paired(q,w,req,lens,mapping,table,width,tile=128,warps=4):
++    q=q.contiguous()
++    w=w.to(torch.bfloat16).contiguous()
++    assert q.shape[0]%2==0 and q.shape[1:]==(32,128)
++    assert mapping.stride(1)==1 and q.dtype==torch.bfloat16 and w.shape==(q.shape[0],32)
++    out=torch.empty((q.shape[0],width),dtype=torch.float32,device=q.device)
++    _pair[(q.shape[0]//2,triton.cdiv(width,tile))](q,w,req.contiguous(),lens.contiguous(),
++        mapping,table,out,width,mapping.stride(0),table.shape[1]//68,
++        table.stride(0),q.stride(0),w.stride(0),GROUP=2,TILE=tile,num_warps=warps)
++    return out
++
++@triton.jit
++def _mapped(q, w, req, lens, mapping, blocks, table, out,
++            width, map_stride, block_stride, page_size, page_stride,
++            qb, qh, wb, H: tl.constexpr, COMPACT: tl.constexpr, TILE: tl.constexpr):
++    row = tl.program_id(0)
++    begin = tl.program_id(1) * TILE
++    col = begin + tl.arange(0, TILE)
++    length = tl.load(lens + row)
++    if (begin < length) | COMPACT:
++        if COMPACT:
++            block = tl.load(blocks + row * block_stride + col // 8, mask=col < width, other=-1)
++            pos = block.to(tl.int32) * 8 + (col % 8)
++        else:
++            pos = col
++        valid = (pos >= 0) & (pos < length) & (col < width)
++        rid = tl.load(req + row).to(tl.int64)
++        slot = tl.load(mapping + rid * map_stride + pos, mask=valid, other=0).to(tl.int64)
++        v = _fp4_index_logits_tile(q, w, table, row, slot, valid, page_size,
++                                   page_stride, qb, qh, wb, H, 64)
++        tl.store(out + row * width + col, v, mask=col < width)
++    else:
++        tl.store(out + row * width + col, -float("inf"), mask=col < width)
++
++def mapped_logits(q,w,req,lens,mapping,table,width,blocks=None):
++    q=q.contiguous()
++    w=w.to(torch.bfloat16).contiguous()
++    req=req.contiguous()
++    lens=lens.to(torch.int64).contiguous()
++    m,h,d=q.shape
++    assert d==128 and h==32 and q.dtype==torch.bfloat16
++    assert mapping.stride(1)==1 and table.shape[1]%68==0
++    compact=blocks is not None
++    if compact:
++        blocks=blocks.contiguous()
++        width=blocks.shape[1]*8
++    out=torch.empty((m,width),dtype=torch.float32,device=q.device)
++    _mapped[(m,triton.cdiv(width,64))](
++        q,w,req,lens,mapping,blocks if compact else req,table,out,
++        width,mapping.stride(0),blocks.stride(0) if compact else 0,table.shape[1]//68,
++        table.stride(0),q.stride(0),q.stride(1),w.stride(0),
++        H=h,COMPACT=compact,TILE=64,num_warps=4)
++    return out
++
++
++def run(q,w,req,lens,mapping,table,width,blocks=None,split=False):
++    m=q.shape[0]
++    if blocks is not None or m==1 or m%2 and not split:
++        return mapped_logits(q,w,req,lens,mapping,table,width,blocks)
++    if not m%2:return paired(q,w,req,lens,mapping,table,width)
++    q=q.contiguous()
++    w=w.to(torch.bfloat16).contiguous()
++    lens=lens.to(torch.int64).contiguous()
++    req=req.contiguous()
++    out=torch.empty((m,width),dtype=torch.float32,device=q.device)
++    _pair[(m//2,triton.cdiv(width,128))](q,w,req,lens,mapping,table,out,width,mapping.stride(0),
++        table.shape[1]//68,table.stride(0),q.stride(0),w.stride(0),GROUP=2,TILE=128,num_warps=4)
++    _mapped[(1,triton.cdiv(width,64))](
++        q[-1:],w[-1:],req[-1:],lens[-1:],mapping,req,table,out[-1:],
++        width,mapping.stride(0),0,table.shape[1]//68,table.stride(0),q.stride(0),q.stride(1),
++        w.stride(0),H=32,COMPACT=False,TILE=64,num_warps=4)
++    return out
+--- a/python/sglang/srt/models/deepseek_common/moe_transport.py
++++ b/python/sglang/srt/models/deepseek_common/moe_transport.py
+@@ -409,6 +409,11 @@
+         from sglang.srt.layers.moe.utils import should_add_replicated_moe_output
+
+         with get_forward().scoped(mlp_reduce_scatter=not reduce):
++            if reduce and self.pieces is not None and not torch.compiler.is_compiling():
++                from sglang.srt.km_fusion import merge_reduce
++                fused=merge_reduce(self.pieces)
++                if fused is not None:
++                    return fused
+             value = (
+                 self.pieces.get_merged() if self.pieces is not None else self.partial
+             )
+--- a/python/sglang/srt/parser/deepseek_recipe_renderer.py
++++ b/python/sglang/srt/parser/deepseek_recipe_renderer.py
+@@ -7,6 +7,7 @@
+ import functools
+ import json
+ import logging
++import os
+ import re
+ import uuid
+ from types import ModuleType
+@@ -280,10 +281,24 @@
+         task: Optional[str] = None,
+         effort_budget: Optional[int] = None,
+         image_urls: Optional[list[str]] = None,
++        span_owner: Optional[str] = None,
+     ) -> list[int]:
+         """Prompt ids for `body` (see `pre_normalize`); a request recipe rejects
+         raises ValueError. `image_urls` receives the images in placeholder order."""
+         conversation = self.convert(body, effort_budget=effort_budget)
++        if (os.getenv("KM_TOOL_SPANS")=="1" and self._text_span_cache is not None
++                and self._fast_prompt_tokenizer is None and task is None
++                and isinstance(span_owner,str) and re.fullmatch("[a-f0-9]{64}",span_owner)
++                and not body.get("response_format") and not body.get("continue_final_message")
++                and all(m.get("role") in ("system","assistant","user","tool")
++                        and isinstance(m.get("content"),str) and not m.get("content_blocks")
++                        and not m.get("tools")
++                        for m in body["messages"])
++                and any(len(m["content"])>=self._text_span_cache.threshold for m in body["messages"])):
++            ids=self._text_span_cache.encode(self,conversation,span_owner)
++            if effort_budget is not None and conversation.thinking_mode:
++                ids=self._replace_effort_budget(ids,effort_budget)
++            return ids
+         if (self._text_span_cache is not None and self._fast_prompt_tokenizer is None
+                 and task is None and effort_budget is None
+                 and not body.get("tools") and not body.get("response_format")
+--- a/python/sglang/srt/parser/message_token_cache.py
++++ b/python/sglang/srt/parser/message_token_cache.py
+@@ -62,7 +62,7 @@
+
+     def _store(self,text,ids):
+         # Immutable exact text keys; no approximate matching or hash-only lookup.
+-        charge=4*len(text)+ids.size*4+512
++        charge=4*len(text[-1] if isinstance(text,tuple) else text)+ids.size*4+512
+         if charge>self.budget or ids.size==0:
+             return
+         data=ids.tobytes()
+@@ -77,7 +77,7 @@
+             self.fills+=1
+             self._schedule()
+
+-    def encode(self,recipe,conversation):
++    def encode(self,recipe,conversation,owner=None):
+         native=recipe._encoding
+         rendered=native.render_conversation(conversation)
+         text=rendered.prompt
+@@ -97,14 +97,18 @@
+             left,right=ranges[j][1],ranges[j+1][0]
+             if right-left>=self.threshold:spans.append((j,text[left:right]))
+         if not spans:return native.encode(conversation)
+-        cached={j:self._get(piece) for j,piece in spans}
++        # Exact equality on a renderer-bounded span, scoped to the requester.
++        # No template directives or generated IDs are synthesized here.
++        def key(piece):
++            return (owner,piece) if owner is not None else piece
++        cached={j:self._get(key(piece)) for j,piece in spans}
+         if any(v is None for v in cached.values()):
+             original=native.encode(conversation)
+             values=np.asarray(original,dtype=np.int32)
+             loc=np.flatnonzero((values<3)|(values>=128000))
+             if len(loc)==len(controls) and np.array_equal(values[loc],controls):
+                 for j,piece in spans:
+-                    self._store(piece,values[loc[j]+1:loc[j+1]])
++                    self._store(key(piece),values[loc[j]+1:loc[j+1]])
+             return original
+         # Only spans bounded by renderer-issued control tokens are reusable.
+         # Encoding an ordinary string in isolation can interpret literal control

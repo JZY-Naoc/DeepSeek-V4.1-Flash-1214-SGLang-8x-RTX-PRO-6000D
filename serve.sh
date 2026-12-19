@@ -31,8 +31,14 @@ export SGLANG_UNIFIED_RADIX_TREE_CORE_BACKEND=rust KM_MM_PREFIX=0
 case "$variant" in
  k) export SGLANG_RAGGED_VERIFY_MODE=static ;;
  h) ;;
- managed|mm-prefix)
-    if [[ "$variant" == mm-prefix ]]; then
+ managed|mm-prefix|stream-topk)
+    if [[ "$variant" == stream-topk ]]; then
+      export KM_EXACT_TRIAL="$ROOT/profiles/stream" KM_TOOL_SPANS=1 KM_HANDOFF=1
+      for module in km_merged km_pages libkm_topk libkm_block; do
+        test -s "$TREE/python/sglang/srt/$module.so" || { echo "Missing $module.so. Run tools/compile.py first.";exit 1; }
+      done
+    fi
+    if [[ "$variant" == mm-prefix || "$variant" == stream-topk ]]; then
       export KM_MM_PREFIX=1 SGLANG_MAX_NEW_TOKENS_LIMIT=393216
     fi
     export SGLANG_UNIFIED_RADIX_TREE_CORE_BACKEND=python

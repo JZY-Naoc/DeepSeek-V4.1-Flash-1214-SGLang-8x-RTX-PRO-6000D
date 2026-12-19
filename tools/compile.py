@@ -8,6 +8,9 @@ profile=(tree/'.archive-profile').read_text().strip()
 pin=py/'srt/layers/quantization/session1216_mx2.py'
 meta=json.loads((root/'source.json').read_text())
 assert hashlib.sha256(pin.read_bytes()).hexdigest()==meta['profiles'][profile][str(pin.relative_to(tree))]
+if profile == 'stream-topk':
+    from build_stream import build
+    build(tree)
 lib=pin.with_name('libsession1216_mx2.so')
 assert not lib.exists()
 # Native SGLang wheel components are not stored in the archive.

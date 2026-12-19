@@ -1,10 +1,18 @@
 # DeepSeek-V4.1-Flash-1214 · SGLang on 8 × NVIDIA RTX PRO 6000D
 
-Run DeepSeek V4.1 Flash 1214 on eight RTX PRO 6000D GPUs with SGLang. Includes SM120 kernels, TP8 / EP4 inference, DSPARK speculative decoding, multimodal KV cache reuse and reproducible benchmarks.
+Run DeepSeek V4.1 Flash 1214 on eight RTX PRO 6000D GPUs with SGLang. Includes SM120 kernels, TP8 / EP4 inference, DSPARK speculative decoding, streaming Top-K, fused expert communication and multimodal KV cache reuse.
 
-这套补丁用于在单机 8 张 RTX PRO 6000D 上部署 DeepSeek V4.1 Flash 1214，支持 1M 上下文、图文前缀缓存和投机解码。当前版本为 `mm-prefix`，保留模型原始权重精度。可从[还原步骤](#还原当前生产版本)开始，也可以先查看[性能测试](#图文前缀复用)。
+这套补丁用于在单机 8 张 RTX PRO 6000D 上部署 DeepSeek V4.1 Flash 1214，支持 1M 上下文、图文前缀缓存和投机解码。当前版本为 `stream-topk`，保留模型原始权重精度。可从[还原步骤](#还原当前生产版本)开始，也可以先查看[性能测试](#图文前缀复用)。
 
 这是独立社区项目。源码补丁、脚本与测试按 [Apache-2.0](LICENSE) 开源，模型权重及外部依赖须自行取得，遵循各自许可。仓库只包含工程文件、合成测试和汇总指标。
+
+## 流式 Top-K 和专家通信融合
+
+在 `mm-prefix` 上保留原权重、MXFP8 激活、FP8 KV 和四草稿 DSPARK。位置筛选按原生 BF16 舍入后的分数做两遍基数选择，保留并列位置规则和最终索引顺序。块选择仍按原规则强制包含最新块。通信融合在相同 BF16 舍入点合并共享与路由专家输出，沿用当前归约顺序。分词交接要求预检与生成使用相同的账号隔离值和一致的请求体，账号标识须由可信网关设置。
+
+- [交叉测试结果](results/stream-topk.md) 分列旧短问、持续生成和混合预填充。含思考的单请求速度和计入首字的整批吞吐分别报告。
+- [Python 补丁](patches/stream-topk.patch) 和 [CUDA 源码](native/stream) 配套使用。仅在 SM120、8 卡 TP8 EP4、固定依赖和已测矩阵形状上验证。请在不同环境先核对通信布局与索引一致性。
+- 更多草稿、复制提案和专家重排未纳入此配置。旧配置仍可通过 `python restore.py mm-prefix` 和原参数单独恢复。
 
 ## 图文前缀复用
 
@@ -25,7 +33,8 @@ Run DeepSeek V4.1 Flash 1214 on eight RTX PRO 6000D GPUs with SGLang. Includes S
 | k | SGLang 上游 | SM120 共享专家原生算子、PCIe IPC 通信、长上下文稀疏索引、分层 Engram、前缀检查点与调度 |
 | h | k | mHC 混合统计优化、单路固定验证和多人自适应预算 |
 | managed | h | 上一版，统一 Python 树、按命名空间统计和定向 KV 前缀淘汰、图片前缀归属、八卡一致性检查 |
-| mm-prefix | managed | 当前版本。首图隔离与按页匹配，DSPARK、账号级 KV 管理、预填充和解码计时 |
+| mm-prefix | managed | 首图隔离与按页匹配，DSPARK、账号级 KV 管理、预填充和解码计时 |
+| stream-topk | mm-prefix | 当前版本。稀疏索引、专家输出合并与 PCIe 归约融合、分词复用 |
 | dual | h | 独立单路目标 CUDA Graph、元数据提前准备、主存分片预读、整数页索引融合和专家重排 |
 | night | dual | 专家相加与 TP8 AllReduce 融合、SM120 输入打包、不同草稿长度的对照 |
 
@@ -43,8 +52,8 @@ git clone --no-checkout https://github.com/sgl-project/sglang.git ../sglang-sour
 uv venv --python 3.12 .venv
 source .venv/bin/activate
 uv pip install -r requirements.lock
-export TREE="$(realpath -m ../sglang-mm-prefix)"
-python restore.py mm-prefix ../sglang-source "$TREE"
+export TREE="$(realpath -m ../sglang-stream-topk)"
+python restore.py stream-topk ../sglang-source "$TREE"
 export CUDA_HOME="$VIRTUAL_ENV/lib/python3.12/site-packages/nvidia/cu13"
 export PATH="$CUDA_HOME/bin:$PATH"
 export LD_LIBRARY_PATH="$CUDA_HOME/lib:${LD_LIBRARY_PATH:-}"
@@ -67,10 +76,23 @@ CHECK_ONLY=1 ./serve.sh
 
 ## 配置、验证与边界
 
-- [profiles](profiles) 保存模型运行参数、SPS 成本表和专家位置映射。单请求最大总长度 1,048,576，mm-prefix 输出服务上限 393,216，旧版本为 131,072，总 KV 预算 8,388,608，最多 32 路。原始 MXFP4 专家和 MXFP8 激活，第 1 层 Engram 在显存，第 14 层按八卡分片放在系统内存。HiCache 内存与 SSD 分级卸载关闭。
-- managed 和 mm-prefix 的管理接口只供可信本地网关调用。认证文件位置已参数化。网关应按账号生成随机独立的 64 位十六进制字符串，覆盖客户端的 cache_salt。统计键为该字符串的 SHA-256 十六进制摘要。管理请求使用引擎的 set_internal_state 接口，同时校验 Bearer 与 X-KV-Control。以 portal_kv:stats 请求汇总，portal_kv:加摘要请求定向清理，操作仅在引擎空闲时执行。严禁把管理接口或管理凭证暴露给普通客户端。
+- [profiles](profiles) 保存模型运行参数、SPS 成本表和专家位置映射。单请求最大总长度 1,048,576，mm-prefix 和 stream-topk 输出服务上限 393,216，旧版本为 131,072，总 KV 预算 8,388,608，最多 32 路。原始 MXFP4 专家和 MXFP8 激活，第 1 层 Engram 在显存，第 14 层按八卡分片放在系统内存。HiCache 内存与 SSD 分级卸载关闭。
+- managed、mm-prefix 和 stream-topk 的管理接口只供可信本地网关调用。认证文件位置已参数化。网关应按账号生成随机独立的 64 位十六进制字符串，覆盖客户端的 cache_salt。统计键为该字符串的 SHA-256 十六进制摘要。管理请求使用引擎的 set_internal_state 接口，同时校验 Bearer 与 X-KV-Control。以 portal_kv:stats 请求汇总，portal_kv:加摘要请求定向清理，操作仅在引擎空闲时执行。严禁把管理接口或管理凭证暴露给普通客户端。
 - [tools/probe.py](tools/probe.py) 在空闲测试机上进行开思考的 1、4、8 路中文流式抽测。可指定 --rows 2000 和 --tokens 512。输入为临时合成，仅输出计数和速度。该抽测不复用原评测对话。tools/score.py 保留历史评分逻辑，原始输入和逐请求记录未上传，不能从汇总表反推完整评测过程。
-- 归档校验从干净的上游对象分别还原六个版本，每版对照超过 12,000 个文件。managed 和 mm-prefix 以参数化后的管理密钥路径比较。原生共享专家库重编译后通过 4,723,904 个合成输出值的逐位对照。已进行还原版启动参数解析，未在全新机器上下载权重重跑八卡全套测试。
+- 历史归档校验从干净的上游对象分别还原六个版本，每版对照超过 12,000 个文件。managed 和 mm-prefix 以参数化后的管理密钥路径比较。原生共享专家库重编译后通过 4,723,904 个合成输出值的逐位对照。已进行还原版启动参数解析，未在全新机器上下载权重重跑八卡全套测试。
+
+## 验证 stream-topk
+
+在编译完成且 GPU 空闲时，使用与启动相同的 Python 环境运行。第一项对照当前 PyTorch 的并列与掩码行为，第二项核对块选择及页映射。应在升级 PyTorch、FlashInfer 或 CUDA 后重新验证。
+
+```bash
+export PYTHONPATH="$TREE/python"
+export KM_EXACT_TRIAL="$PWD/profiles/stream"
+python tools/stream/check.py
+python tools/stream/check_pages.py
+```
+
+`native/stream/merged.cu` 从 FlashInfer 0.7.4 PCIe IPC 集合通信实现改编，保留 Apache-2.0 许可声明。当前运行库的 IPC 实现、块数、线程数、workspace 尺寸必须与白名单相符，其他情形退回原路径。上游布局变更须先重新核验兼容性。
 
 ## 验证 mm-prefix
 
